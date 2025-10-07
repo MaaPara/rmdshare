@@ -1,0 +1,7 @@
+# Copy this file to .Renviron, and modify the line below to point to where the data
+# are on your computer. This way the same Rmd file will work on everyone's computer
+# without modifying file paths.
+
+# Set this to the location of the COVIDFuture data files on your computer
+# (previously in setwd() function in Rmd file)
+DATA_PATH="path/to/data/files/"
