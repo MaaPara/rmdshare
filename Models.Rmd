@@ -18,17 +18,16 @@ library(lme4)
 library(glmmTMB)
 library(forcats)
 
-# directory (CHANGE when you run)
-setwd("C:/Users/paras/Downloads/COVIDPANEL")
+DATA_PATH = Sys.getenv("DATA_PATH")
 ```
 
 # Load Data
 ```{r}
 # load all waves as character
-w1 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", col_types = cols(.default = "c"))
-w2 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", col_types = cols(.default = "c"))
-w3 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", col_types = cols(.default = "c"))
-w4 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE4DATAFINAL.csv", col_types = cols(.default = "c"))
+w1 <- read_csv(file.path(DATA_PATH, "WAVE1DATAFINAL.csv"), col_types = cols(.default = "c"))
+w2 <- read_csv(file.path(DATA_PATH, "WAVE2DATAFINAL.csv"), col_types = cols(.default = "c"))
+w3 <- read_csv(file.path(DATA_PATH, "WAVE3DATAFINAL.csv"), col_types = cols(.default = "c"))
+w4 <- read_csv(file.path(DATA_PATH, "WAVE4DATAFINAL.csv"), col_types = cols(.default = "c"))
 
 universe <- tibble(resp_id = union(trimws(w1$resp_id), trimws(w4$resp_id)))
 ```
