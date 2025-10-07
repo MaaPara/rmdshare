@@ -1,0 +1,779 @@
+---
+title: "Accuracy + Link + Stabillity"
+output: html_document
+date: "2025-09-17"
+---
+
+# Setup
+```{r setup, include=FALSE}
+# libraries
+library(readr)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(tibble)
+library(ggplot2)
+library(lme4)
+library(glmmTMB)
+library(forcats)
+
+# directory (CHANGE when you run)
+setwd("C:/Users/paras/Downloads/COVIDPANEL")
+```
+
+# Load Data
+```{r}
+# load all waves as character
+w1 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", col_types = cols(.default = "c"))
+w2 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", col_types = cols(.default = "c"))
+w3 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", col_types = cols(.default = "c"))
+w4 <- read_csv("C:/Users/paras/Downloads/COVIDPANEL/WAVE4DATAFINAL.csv", col_types = cols(.default = "c"))
+
+universe <- tibble(resp_id = union(trimws(w1$resp_id), trimws(w4$resp_id)))
+```
+
+# Helper Functions
+```{r}
+# normalize and yes/no helpers
+norm <- function(x) tolower(trimws(x))
+
+yn <- function(x){
+  z <- norm(x)
+  case_when(z %in% c("yes","y") ~ "yes",
+            z %in% c("no","n")  ~ "no",
+            TRUE ~ NA_character_)
+}
+
+# wfh option → yes/no
+h_w4_option_yesno <- function(x){
+  z <- norm(x)
+  case_when(
+    z == "almost never (only in special circumstances)" ~ "no",
+    z %in% c("almost always (i go to my workplace less than once/week)",
+             "part-time (at least once a week, but not all the time)") ~ "yes",
+    TRUE ~ NA_character_
+  )
+}
+
+# frequency bucket mappings (expectations vs actuals)
+homog_w123 <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("every day","a few times/week","once/week","a few times a week") ~ "frequent",
+    z %in% c("a few times/month")                                             ~ "moderate",
+    z %in% c("a few times/year","never")                                      ~ "rare",
+    TRUE ~ NA_character_
+  )
+}
+homog_w4 <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("every day","a few times a week") ~ "frequent",
+    z %in% c("a few times a month","neutral","i am buying less because of the economy","2","4") ~ "moderate",
+    z %in% c("a few times a year","never") ~ "rare",
+    TRUE ~ NA_character_
+  )
+}
+
+# transport homogenization: change vs before to frequency
+bridge_change_to_freq <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("much more than before","somewhat more than before") ~ "frequent",
+    z %in% c("about the same")                                    ~ "moderate",
+    z %in% c("somewhat less than before")                         ~ "moderate",
+    z %in% c("much less than before")                             ~ "rare",
+    TRUE ~ NA_character_
+  )
+}
+
+# numeric ladder for categories
+cat2num <- c(no_option = 0L, rare = 1L, moderate = 2L, frequent = 3L)
+```
+
+# Demographics
+```{r}
+# BA+ education from W1
+educ_baplus_df <- w1 %>%
+  transmute(
+    resp_id     = trimws(resp_id),
+    educ_baplus = as.integer(norm(educ) %in% c("bachelor's degree(s) or some graduate school",
+                                               "completed graduate degree(s)"))
+  )
+
+# collapse income into Low/Mid/High
+map_income3 <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("less than $10,000","$10,000 to $14,999","$15,000 to $24,999",
+             "$25,000 to $34,999","$35,000 to $49,999") ~ "Low",
+    z %in% c("$50,000 to $74,999","$75,000 to $99,999")  ~ "Mid",
+    z %in% c("$100,000 to $124,999","$125,000 to $149,999",
+             "$150,000 to $199,999","$200,000 or more") ~ "High",
+    TRUE ~ NA_character_
+  )
+}
+
+income_df <- w1 %>%
+  transmute(resp_id = trimws(resp_id), income3 = factor(map_income3(hhincome),
+                                                        levels = c("Low","Mid","High")))
+
+# gender & renter
+gender_renter_df <- w1 %>%
+  transmute(
+    resp_id = trimws(resp_id),
+    gender  = case_when(norm(gender) == "female" ~ "Female",
+                        norm(gender) == "male"   ~ "Male",
+                        TRUE ~ NA_character_),
+    renter  = case_when(norm(tenure_harm) == "rent" ~ 1L,
+                        norm(tenure_harm) %in% c("own with a mortgage","own without a mortgage") ~ 0L,
+                        TRUE ~ NA_integer_)
+  ) %>%
+  mutate(gender = factor(gender, levels = c("Male","Female")))
+
+# annoying warning that im supressing
+numify <- function(x) suppressWarnings(as.numeric(x))
+
+# build age categories from W1/W4
+age_df <- universe %>%
+  left_join(
+    tibble(
+      resp_id = trimws(w1$resp_id),
+      age_w1  = numify(w1$age),
+      age_w1b = if ("w1_age" %in% names(w1)) numify(w1$w1_age) else NA_real_
+    ),
+    by = "resp_id"
+  ) %>%
+  left_join(
+    tibble(
+      resp_id = trimws(w4$resp_id),
+      age_w4  = if ("w4_age" %in% names(w4)) numify(w4$w4_age) else NA_real_,
+      age_w4b = if ("Age"    %in% names(w4)) numify(w4$Age)    else NA_real_
+    ),
+    by = "resp_id"
+  ) %>%
+  mutate(
+    age_num = coalesce(age_w1, age_w1b, age_w4, age_w4b),
+    age_group = case_when(
+      !is.na(age_num) & age_num >= 18 & age_num <= 24 ~ "18-24",
+      !is.na(age_num) & age_num >= 25 & age_num <= 34 ~ "25-34",
+      !is.na(age_num) & age_num >= 35 & age_num <= 44 ~ "35-44",
+      !is.na(age_num) & age_num >= 45 & age_num <= 54 ~ "45-54",
+      !is.na(age_num) & age_num >= 55 & age_num <= 64 ~ "55-64",
+      !is.na(age_num) & age_num >= 65 & age_num <= 74 ~ "65-74",
+      !is.na(age_num) & age_num >= 75                 ~ "75+",
+      TRUE ~ NA_character_
+    ) %>% factor(levels = c("25-34","18-24","35-44","45-54","55-64","65-74","75+"))
+  ) %>%
+  select(resp_id, age_group)
+
+# job change in any wave
+job_any <- bind_rows(
+  w1 %>% transmute(resp_id = trimws(resp_id), jc = yn(job_change)),
+  w2 %>% transmute(resp_id = trimws(resp_id), jc = yn(w2_jobchange)),
+  w3 %>% transmute(resp_id = trimws(resp_id), jc = yn(w3_jobchange)),
+  w4 %>% transmute(resp_id = trimws(resp_id), jc = yn(w4_jobchange))
+) %>%
+  group_by(resp_id) %>%
+  summarise(jobchg_ever = as.integer(any(jc == "yes", na.rm = TRUE)), .groups = "drop")
+
+# merge demographics + include flag
+demo <- universe %>%
+  left_join(gender_renter_df, by = "resp_id") %>%
+  left_join(educ_baplus_df, by = "resp_id") %>%
+  left_join(income_df,      by = "resp_id") %>%
+  left_join(age_df,         by = "resp_id") %>%
+  left_join(job_any,        by = "resp_id") %>%
+  mutate(
+    educ_baplus  = coalesce(educ_baplus, 0L),
+    jobchg_ever  = coalesce(jobchg_ever, 0L),
+    include_flag = as.integer(educ_baplus == 1L | jobchg_ever == 1L)
+  )
+```
+
+# Behavior Specifications
+```{r}
+# shopping & dining variables across waves dictionary
+quad_shdi <- tribble(
+  ~behaviour, ~w1_var,                          ~w2_var,                           ~w3_var,                           ~w4_var,
+  "Shop",     "shdi_exp_onlineother_w1b",       "w2_shdi_exp_onlineother",         "w3_shdi_exp_onlineother",         "w4_shdi_now_cat_7",
+  "Dine",     "shdi_exp_restaurant_dinein_w1b", "w2_shdi_exp_restaurant_dinein",   "w3_shdi_exp_restaurant_dinein",   "w4_shdi_now_cat_4",
+  "Pickup",   "shdi_exp_groceries_pickup_w1b",  "w2_shdi_exp_groceries_pickup",    "w3_shdi_exp_groceries_pickup",    "w4_shdi_now_cat_2",
+  "InStore",  "shdi_exp_groceries_instore_w1b", "w2_shdi_exp_groceries_instore",   "w3_shdi_exp_groceries_instore",   "w4_shdi_now_cat_1"
+)
+
+# transport variables dictionary across waves
+quad_tr <- tribble(
+  ~behaviour,   ~w1_var,                       ~w2_var,              ~w3_var,              ~w4_var,
+  "PrivVeh",    "tr_freq_exp_privateveh_w1b",  "w2_tr_freq_exp_7",   "w3_tr_freq_exp_7",   "tr_freq_now_7",
+  "Ridehail",   "tr_freq_exp_ridehail",        "w2_tr_freq_exp_3",   "w3_tr_freq_exp_3",   "tr_freq_now_3",
+  "Transit",    "tr_freq_exp_transit",         "w2_tr_freq_exp_4",   "w3_tr_freq_exp_4",   "tr_freq_now_4",
+  "BikePers",   "tr_freq_exp_bikepers_w1b",    "w2_tr_freq_exp_9",   "w3_tr_freq_exp_9",   "tr_freq_now_8",
+  "BikeShared", "tr_freq_exp_bikeshared_w1b",  "w2_tr_freq_exp_8",   "w3_tr_freq_exp_8",   "tr_freq_now_9",
+  "Walk",       "tr_freq_exp_walk_w1b",        "w2_tr_freq_exp_6",   "w3_tr_freq_exp_6",   "tr_freq_now_6"
+)
+
+# all behaviors (WFH + shopping/dining + transport)
+beh_all <- c("WFH", quad_shdi$behaviour, quad_tr$behaviour)
+```
+
+# WFH Categories
+```{r}
+# expected vs actual WFH categories
+wfh_exp_cat <- tibble(
+  resp_id = trimws(w1$resp_id),
+  cat_exp = ifelse(yn(w1$wfh_expect) == "no", "no_option",
+                   homog_w123(w1$wfh_freq_exp_harm))
+)
+wfh_act_cat <- tibble(
+  resp_id = trimws(w4$resp_id),
+  cat_act = ifelse(h_w4_option_yesno(w4$w4_wfh_policy_option) == "no", "no_option",
+                   homog_w4(w4$w4_wfh_now_freq))
+)
+```
+
+# Accuracy Scoring
+```{r}
+# accuracy scoring function
+score_block <- function(df_e, df_a){
+  inner_join(df_e, df_a, by = "resp_id") %>%
+    filter(!is.na(cat_exp), !is.na(cat_act)) %>%
+    transmute(
+      resp_id,
+      Exp   = unname(cat2num[cat_exp]),
+      Act   = unname(cat2num[cat_act]),
+      error = abs(Exp - Act),
+      acc0  = as.integer(error == 0L),
+      ans   = 1L
+    )
+}
+
+# wfh accuracy
+acc_wfh <- score_block(wfh_exp_cat, wfh_act_cat) %>%
+  transmute(resp_id, WFH_acc0 = acc0, WFH_wrong = as.integer(ans == 1L & acc0 == 0L))
+
+# shopping/dining accuracy
+acc_shdi_list <- map(seq_len(nrow(quad_shdi)), function(i){
+  nm  <- quad_shdi$behaviour[i]
+  e   <- tibble(resp_id = trimws(w1$resp_id), cat_exp = homog_w123(w1[[quad_shdi$w1_var[i]]]))
+  a   <- tibble(resp_id = trimws(w4$resp_id), cat_act = homog_w4(w4[[quad_shdi$w4_var[i]]]))
+  sc  <- score_block(e, a)
+  sc %>% transmute(resp_id,
+                   !!paste0(nm,"_acc0")  := acc0,
+                   !!paste0(nm,"_wrong") := as.integer(ans == 1L & acc0 == 0L))
+})
+
+# transport accuracy
+acc_tr_list <- map(seq_len(nrow(quad_tr)), function(i){
+  nm  <- quad_tr$behaviour[i]
+  e   <- tibble(resp_id = trimws(w1$resp_id), cat_exp = bridge_change_to_freq(w1[[quad_tr$w1_var[i]]]))
+  a   <- tibble(resp_id = trimws(w4$resp_id), cat_act = homog_w4(w4[[quad_tr$w4_var[i]]]))
+  sc  <- score_block(e, a)
+  sc %>% transmute(resp_id,
+                   !!paste0(nm,"_acc0")  := acc0,
+                   !!paste0(nm,"_wrong") := as.integer(ans == 1L & acc0 == 0L))
+})
+
+# combine all accuracy blocks
+panel_acc <- reduce(
+  c(acc_shdi_list, acc_tr_list),
+  .f    = ~ full_join(.x, .y, by = "resp_id"),
+  .init = universe %>% left_join(acc_wfh, by = "resp_id")
+) %>%
+  mutate(across(-resp_id, ~ as.integer(coalesce(., 0L))))
+
+# add miss flags
+for(b in beh_all){
+  panel_acc[[paste0(b,"_miss")]] <- 1L - (panel_acc[[paste0(b,"_acc0")]] + panel_acc[[paste0(b,"_wrong")]])
+}
+
+# check if each row per behavior sums to 0 or 1
+for (b in beh_all){
+  cols <- c(paste0(b,"_acc0"), paste0(b,"_wrong"), paste0(b,"_miss"))
+  v <- panel_acc %>% select(all_of(cols)) %>% mutate(across(everything(), ~ as.integer(coalesce(.,0L))))
+  stopifnot(ncol(v) == 3)
+  stopifnot(all(rowSums(v) %in% c(0L,1L)))
+}
+
+# long accuracy stack
+stacked_acc <- panel_acc %>%
+  pivot_longer(cols = -resp_id, names_to = c("behaviour","flag"), names_sep = "_", values_to = "value") %>%
+  pivot_wider(names_from = flag, values_from = value) %>%
+  filter(miss == 0L) %>%
+  transmute(resp_id,
+            behaviour = factor(behaviour, levels = beh_all),
+            y = as.integer(acc0)) %>%
+  left_join(demo, by = "resp_id") %>%
+  filter(include_flag == 1L)
+```
+
+# Stability Analysis
+```{r}
+# helpr fror category extraction
+get_shdi <- function(df, var, wave) if (wave %in% c("w1","w2","w3")) homog_w123(df[[var]]) else homog_w4(df[[var]])
+get_tr   <- function(df, var, wave) if (wave %in% c("w1","w2")) bridge_change_to_freq(df[[var]]) else homog_w4(df[[var]])
+
+# wfh categories by wave
+fetch_wfh <- function(wave){
+  if (wave == "w1") tibble(resp_id = trimws(w1$resp_id), cat = ifelse(yn(w1$wfh_expect) == "no","no_option", homog_w123(w1$wfh_freq_exp_harm)))
+  else if (wave == "w2") tibble(resp_id = trimws(w2$resp_id), cat = ifelse(yn(w2$w2_wfh_expect) == "no","no_option", homog_w123(w2$w2_wfh_freq_exp)))
+  else if (wave == "w3") tibble(resp_id = trimws(w3$resp_id), cat = NA_character_)
+  else if (wave == "w4") tibble(resp_id = trimws(w4$resp_id), cat = ifelse(h_w4_option_yesno(w4$w4_wfh_policy_option)=="no","no_option", homog_w4(w4$w4_wfh_now_freq)))
+}
+
+# build stability metric per behavior
+build_stability <- function(behaviour){
+  if (behaviour == "WFH"){
+    v1 <- fetch_wfh("w1"); v2 <- fetch_wfh("w2"); v3 <- fetch_wfh("w3"); v4 <- fetch_wfh("w4")
+  } else if (behaviour %in% quad_shdi$behaviour){
+    spec <- quad_shdi %>% filter(behaviour == !!behaviour)
+    v1 <- tibble(resp_id = trimws(w1$resp_id), cat = get_shdi(w1, spec$w1_var, "w1"))
+    v2 <- tibble(resp_id = trimws(w2$resp_id), cat = get_shdi(w2, spec$w2_var, "w2"))
+    v3 <- tibble(resp_id = trimws(w3$resp_id), cat = get_shdi(w3, spec$w3_var, "w3"))
+    v4 <- tibble(resp_id = trimws(w4$resp_id), cat = get_shdi(w4, spec$w4_var, "w4"))
+  } else {
+    spec <- quad_tr %>% filter(behaviour == !!behaviour)
+    v1 <- tibble(resp_id = trimws(w1$resp_id), cat = get_tr(w1, spec$w1_var, "w1"))
+    v2 <- tibble(resp_id = trimws(w2$resp_id), cat = get_tr(w2, spec$w2_var, "w2"))
+    v3 <- tibble(resp_id = trimws(w3$resp_id), cat = homog_w123(w3[[spec$w3_var]]))
+    v4 <- tibble(resp_id = trimws(w4$resp_id), cat = homog_w4(w4[[spec$w4_var]]))
+  }
+
+  ids <- unique(c(v1$resp_id, v2$resp_id, v3$resp_id, v4$resp_id))
+  tibble(resp_id = ids) %>%
+    left_join(v1, by = "resp_id") %>% rename(c1 = cat) %>%
+    left_join(v2, by = "resp_id") %>% rename(c2 = cat) %>%
+    left_join(v3, by = "resp_id") %>% rename(c3 = cat) %>%
+    left_join(v4, by = "resp_id") %>% rename(c4 = cat) %>%
+    transmute(
+      resp_id, behaviour = .env$behaviour,
+      n1 = unname(cat2num[c1]), n2 = unname(cat2num[c2]),
+      n3 = unname(cat2num[c3]), n4 = unname(cat2num[c4]),
+      s12 = ifelse(!is.na(n1) & !is.na(n2), as.integer(n1 == n2), NA_integer_),
+      s23 = ifelse(!is.na(n2) & !is.na(n3), as.integer(n2 == n3), NA_integer_),
+      s34 = ifelse(!is.na(n3) & !is.na(n4), as.integer(n3 == n4), NA_integer_),
+      t12 = as.integer(!is.na(s12)), t23 = as.integer(!is.na(s23)), t34 = as.integer(!is.na(s34)),
+      stable_pairs = rowSums(cbind(s12, s23, s34), na.rm = TRUE),
+      total_pairs  = t12 + t23 + t34,
+      stability_S  = ifelse(total_pairs > 0, stable_pairs / total_pairs, NA_real_)
+    )
+}
+
+stab_df <- map(beh_all, build_stability) %>% bind_rows() %>%
+  left_join(demo, by = "resp_id") %>%
+  filter(include_flag == 1L, total_pairs > 0)
+```
+
+# Models
+```{r}
+# 1 Stability: demographics (binomial with random intercept by person)
+m_stab <- glmer(
+  cbind(stable_pairs, total_pairs - stable_pairs) ~
+    age_group + gender + renter + educ_baplus + income3 + jobchg_ever +
+    (1 | resp_id),
+  data   = stab_df,
+  family = binomial,
+  control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+)
+
+# 2 inverse weighting for the accuracy models
+acc_risk <- panel_acc %>%
+  pivot_longer(cols = -resp_id, names_to = c("behaviour","flag"), names_sep = "_", values_to = "value") %>%
+  pivot_wider(names_from = flag, values_from = value) %>%
+  transmute(resp_id, behaviour, observed = as.integer(miss == 0L)) %>%
+  left_join(demo, by = "resp_id") %>%
+  filter(include_flag == 1L)
+
+obs_model <- glm(observed ~ age_group + gender + renter + educ_baplus + income3,
+                 data = acc_risk, family = binomial)
+
+acc_risk <- acc_risk %>%
+  mutate(
+    p_hat = predict(obs_model, newdata = acc_risk, type = "response"),
+    p_hat = pmin(pmax(p_hat, 0.02), 0.98),     # trim
+    w_ipw = 1 / p_hat,
+    w_ipw = pmin(w_ipw, 10),
+    w_ipw = w_ipw / mean(w_ipw, na.rm = TRUE)  # center
+  )
+
+stacked_acc_w <- stacked_acc %>%
+  mutate(behaviour = relevel(behaviour, ref = "WFH")) %>%
+  left_join(acc_risk %>% select(resp_id, behaviour, w_ipw), by = c("resp_id","behaviour"))
+
+m_acc <- glmmTMB(
+  y ~ behaviour + age_group + gender + renter + educ_baplus + income3 + jobchg_ever + (1 | resp_id),
+  data = stacked_acc_w, family = binomial, weights = w_ipw
+)
+
+# 3 Link accuracy to stability + demographics (weighted), random intercept by person
+acc_with_stab <- stacked_acc_w %>%
+  left_join(stab_df %>% select(resp_id, behaviour, stability_S), by = c("resp_id","behaviour")) %>%
+  filter(!is.na(stability_S)) %>%
+  mutate(stability_S = as.numeric(scale(stability_S)))
+
+m_link <- glmmTMB(
+  y ~ stability_S + age_group + gender + renter + educ_baplus + income3 + jobchg_ever + (1 | resp_id),
+  data = acc_with_stab, family = binomial, weights = w_ipw
+)
+
+# 4 WFH option accuracy (yes/no expectation vs actual)
+wfh_opt_w1 <- tibble(resp_id = trimws(w1$resp_id), opt = yn(w1$wfh_expect))
+wfh_opt_w4 <- tibble(resp_id = trimws(w4$resp_id), opt = h_w4_option_yesno(w4$w4_wfh_policy_option))
+wfh_opt_acc <- inner_join(wfh_opt_w1, wfh_opt_w4, by = "resp_id", suffix = c("_w1","_w4")) %>%
+  mutate(y_opt = as.integer(!is.na(opt_w1) & !is.na(opt_w4) & opt_w1 == opt_w4)) %>%
+  left_join(demo, by = "resp_id") %>%
+  filter(include_flag == 1L)
+
+m_wfh_opt <- glm(
+  y_opt ~ age_group + gender + renter + educ_baplus + income3,
+  data = wfh_opt_acc, family = binomial
+)
+
+# 5 wfh frequency accuracy among those with option “yes” in both waves
+yes_both <- wfh_opt_acc %>% filter(opt_w1 == "yes", opt_w4 == "yes") %>% select(resp_id)
+
+wfh_freq_w1 <- tibble(resp_id = trimws(w1$resp_id), cat_w1 = homog_w123(w1$wfh_freq_exp_harm))
+wfh_freq_w4 <- tibble(resp_id = trimws(w4$resp_id), cat_w4 = homog_w4(w4$w4_wfh_now_freq))
+
+wfh_freq_err <- yes_both %>%
+  inner_join(wfh_freq_w1, by = "resp_id") %>%
+  inner_join(wfh_freq_w4, by = "resp_id") %>%
+  transmute(resp_id,
+            error = abs(unname(cat2num[cat_w1]) - unname(cat2num[cat_w4]))) %>%
+  mutate(err_bin = as.integer(error == 0L)) %>%
+  left_join(demo, by = "resp_id") %>%
+  filter(include_flag == 1L)
+
+wfh_freq_err <- wfh_freq_err %>%
+  mutate(age_group_c = fct_collapse(age_group, `65+` = c("65-74","75+")))
+
+m_wfh_freq <- glmer(
+  err_bin ~ age_group_c + gender + renter + educ_baplus + income3 + (1 | resp_id),
+  data = wfh_freq_err, family = binomial,
+  control = glmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e5))
+)
+```
+
+# Sensitivity Analysis
+```{r}
+# mapping
+bridge_m2 <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("much more than before")                                ~ "frequent",
+    z %in% c("somewhat more than before","about the same",
+             "somewhat less than before")                             ~ "moderate",
+    z %in% c("much less than before")                                 ~ "rare",
+    TRUE ~ NA_character_
+  )
+}
+bridge_m3 <- function(x){
+  z <- norm(x)
+  case_when(
+    z %in% c("much more than before","somewhat more than before") ~ "frequent",
+    z %in% c("about the same","somewhat less than before")        ~ "moderate",
+    z %in% c("much less than before")                             ~ "rare",
+    TRUE ~ NA_character_
+  )
+}
+
+mean_err_by_map <- function(bridge_fun){
+  bind_rows(lapply(seq_len(nrow(quad_tr)), function(i){
+    nm <- quad_tr$behaviour[i]
+    e  <- tibble(resp_id = trimws(w1$resp_id), cat_exp = bridge_fun(w1[[quad_tr$w1_var[i]]]))
+    a  <- tibble(resp_id = trimws(w4$resp_id), cat_act = homog_w4(w4[[quad_tr$w4_var[i]]]))
+    score_block(e,a) %>% transmute(behaviour = nm, error = error)
+  })) %>% group_by(behaviour) %>% summarise(mean_err = mean(error, na.rm = TRUE), .groups = "drop")
+}
+
+sens_tbl <- bind_rows(
+  mean_err_by_map(bridge_change_to_freq) %>% mutate(mapping = "M1"),
+  mean_err_by_map(bridge_m2)              %>% mutate(mapping = "M2"),
+  mean_err_by_map(bridge_m3)              %>% mutate(mapping = "M3")
+)
+```
+
+# Outputs
+```{r}
+cat("stability model");   print(summary(m_stab))
+cat("\accuracy model (ipw)"); print(summary(m_acc))
+cat("link model (accuracy ~ stability, ipw)"); print(summary(m_link))
+cat("wfh option accuracy"); print(summary(m_wfh_opt))
+cat("wfh frequency exact (among yes/yes)"); print(summary(m_wfh_freq))
+cat("transport bridge sensitivity (mean error)"); print(sens_tbl)
+
+# distribution of perfect accuracies
+panel_acc <- panel_acc %>%
+  mutate(n_acc = rowSums(select(., ends_with("_acc0"))),
+         n_ans = rowSums(select(., ends_with("_acc0")) + select(., ends_with("_wrong"))))
+ggplot(panel_acc %>% filter(n_ans > 0), aes(n_acc)) +
+  geom_bar() +
+  labs(title = "# behaviors perfectly accurate (w1 vs w4)", x = "count", y = "respondents") +
+  theme_minimal()
+
+# wfh signed error (expected – actual)
+eff_map <- c(no_option = 0L, rare = 1L, moderate = 2L, frequent = 3L)
+wfh_signed <- inner_join(wfh_exp_cat, wfh_act_cat, by = "resp_id") %>%
+  transmute(signed = eff_map[cat_exp] - eff_map[cat_act]) %>%
+  count(signed, .drop = FALSE) %>%
+  complete(signed = -3:3, fill = list(n = 0)) %>%
+  mutate(pct = 100*n/sum(n), signed_f = factor(signed, levels = -3:3))
+ggplot(wfh_signed, aes(signed_f, n)) +
+  geom_col() +
+  geom_text(aes(label = paste0(round(pct,1), "%")), vjust = -0.4) +
+  labs(title = "wfh signed error (w1 expected − w4 actual)", x = "signed distance", y = "count") +
+  theme_minimal()
+```
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(stringr)
+
+fmt_pct <- function(x, d=1) ifelse(is.na(x), NA, sprintf(paste0("%.", d, "f%%"), 100*x))
+
+# Sample characteristics Accuracy analytic set (unique respondents)
+tab1a <- stacked_acc %>%
+  distinct(resp_id, .keep_all = TRUE) %>%
+  summarise(
+    N = n(),
+    `Age 18–24` = mean(age_group == "18-24", na.rm=TRUE),
+    `Age 25–34` = mean(age_group == "25-34", na.rm=TRUE),
+    `Age 35–44` = mean(age_group == "35-44", na.rm=TRUE),
+    `Age 45–54` = mean(age_group == "45-54", na.rm=TRUE),
+    `Age 55–64` = mean(age_group == "55-64", na.rm=TRUE),
+    `Age 65–74` = mean(age_group == "65-74", na.rm=TRUE),
+    `Age 75+`   = mean(age_group == "75+",   na.rm=TRUE),
+    Female      = mean(gender == "Female",   na.rm=TRUE),
+    Renter      = mean(renter == 1L,         na.rm=TRUE),
+    `BA+`       = mean(educ_baplus == 1L,    na.rm=TRUE),
+    `Income: Low`  = mean(income3 == "Low",  na.rm=TRUE),
+    `Income: Mid`  = mean(income3 == "Mid",  na.rm=TRUE),
+    `Income: High` = mean(income3 == "High", na.rm=TRUE),
+    `Job change (ever)` = mean(jobchg_ever == 1L, na.rm=TRUE)
+  ) %>%
+  tidyr::pivot_longer(-N, names_to="Characteristic", values_to="p") %>%
+  mutate(`Percent` = fmt_pct(p)) %>%
+  select(Characteristic, Percent)
+knitr::kable(tab1a, caption = "Sample characteristics — Accuracy analytic set")
+
+# Stability analytic set (unique respondents)
+tab1b <- stab_df %>%
+  distinct(resp_id, .keep_all = TRUE) %>%
+  summarise(
+    N = n(),
+    `Age 18–24` = mean(age_group == "18-24", na.rm=TRUE),
+    `Age 25–34` = mean(age_group == "25-34", na.rm=TRUE),
+    `Age 35–44` = mean(age_group == "35-44", na.rm=TRUE),
+    `Age 45–54` = mean(age_group == "45-54", na.rm=TRUE),
+    `Age 55–64` = mean(age_group == "55-64", na.rm=TRUE),
+    `Age 65–74` = mean(age_group == "65-74", na.rm=TRUE),
+    `Age 75+`   = mean(age_group == "75+",   na.rm=TRUE),
+    Female      = mean(gender == "Female",   na.rm=TRUE),
+    Renter      = mean(renter == 1L,         na.rm=TRUE),
+    `BA+`       = mean(educ_baplus == 1L,    na.rm=TRUE),
+    `Income: Low`  = mean(income3 == "Low",  na.rm=TRUE),
+    `Income: Mid`  = mean(income3 == "Mid",  na.rm=TRUE),
+    `Income: High` = mean(income3 == "High", na.rm=TRUE),
+    `Job change (ever)` = mean(jobchg_ever == 1L, na.rm=TRUE)
+  ) %>%
+  tidyr::pivot_longer(-N, names_to="Characteristic", values_to="p") %>%
+  mutate(`Percent` = fmt_pct(p)) %>%
+  select(Characteristic, Percent)
+knitr::kable(tab1b, caption = "Sample characteristics Stability analytic set")
+
+# Respondents by wave & balanced panel
+wave_counts <- dplyr::bind_rows(
+  tibble::tibble(Wave = "W1", N = dplyr::n_distinct(w1$resp_id)),
+  tibble::tibble(Wave = "W2", N = dplyr::n_distinct(w2$resp_id)),
+  tibble::tibble(Wave = "W3", N = dplyr::n_distinct(w3$resp_id)),
+  tibble::tibble(Wave = "W4", N = dplyr::n_distinct(w4$resp_id))
+)
+ids_bal <- Reduce(intersect, list(unique(w1$resp_id), unique(w2$resp_id), unique(w3$resp_id), unique(w4$resp_id)))
+tab2 <- bind_rows(wave_counts, tibble::tibble(Wave = "Balanced (present W1–W4)", N = length(ids_bal)))
+knitr::kable(tab2, caption = "Respondents by wave and balanced panel")
+
+stab_long <- stab_df %>%
+  select(resp_id, behaviour, n1, n2, n3, n4) %>%
+  pivot_longer(n1:n4, names_to="wave", values_to="cat_num") %>%
+  mutate(wave = dplyr::recode(wave, n1="W1", n2="W2", n3="W3", n4="W4"),
+         observed = !is.na(cat_num))
+tab3 <- stab_long %>%
+  group_by(behaviour, wave) %>%
+  summarise(N_rows = n(), N_observed = sum(observed), .groups="drop") %>%
+  mutate(`Observed (%)` = fmt_pct(N_observed/N_rows),
+         `Missing (%)`  = fmt_pct(1 - N_observed/N_rows)) %>%
+  select(behaviour, wave, N_rows, N_observed, `Observed (%)`, `Missing (%)`) %>%
+  arrange(behaviour, wave)
+knitr::kable(tab3, caption = "Availability and missingness by behavior and wave")
+
+# Frequency distribution (%) by behavior and wave
+freq_long <- stab_long %>%
+  mutate(cat_lbl = dplyr::case_when(
+    cat_num == 0 ~ "No option",
+    cat_num == 1 ~ "Rare",
+    cat_num == 2 ~ "Moderate",
+    cat_num == 3 ~ "Frequent",
+    TRUE ~ NA_character_
+  )) %>% filter(!is.na(cat_lbl))
+tab4 <- freq_long %>%
+  count(behaviour, wave, cat_lbl) %>%
+  group_by(behaviour, wave) %>%
+  mutate(p = n/sum(n)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = cat_lbl, values_from = p) %>%
+  mutate(across(c(`No option`, Rare, Moderate, Frequent), ~ fmt_pct(.))) %>%
+  arrange(behaviour, wave)
+knitr::kable(tab4, caption = "Frequency distribution by behavior and wave (unweighted)")
+
+# Adjacent-wave transitions (No change / Shift up / Shift down)
+trans_simple <- stab_df %>%
+  transmute(behaviour,
+            d12 = n2 - n1, d23 = n3 - n2, d34 = n4 - n3) %>%
+  pivot_longer(d12:d34, names_to="pair", values_to="delta") %>%
+  mutate(pair = dplyr::recode(pair, d12="W1→W2", d23="W2→W3", d34="W3→W4"),
+         direction = dplyr::case_when(
+           is.na(delta) ~ NA_character_,
+           delta == 0 ~ "No change",
+           delta > 0  ~ "Shift up",
+           TRUE       ~ "Shift down"
+         )) %>%
+  filter(!is.na(direction))
+tab5 <- trans_simple %>%
+  count(behaviour, pair, direction) %>%
+  group_by(behaviour, pair) %>%
+  mutate(p = n/sum(n)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = direction, values_from = p) %>%
+  mutate(across(c(`No change`,`Shift up`,`Shift down`), ~ fmt_pct(.))) %>%
+  arrange(behaviour, pair)
+knitr::kable(tab5, caption = "Adjacent-wave transitions by behavior (unweighted)")
+
+# Accuracy (W1 expectation vs W4 actual) by behavior — unmodeled
+tab6a <- stacked_acc %>%
+  group_by(behaviour) %>%
+  summarise(
+    N_rows = n(),
+    N_resp = dplyr::n_distinct(resp_id),
+    `Exact match (%)` = fmt_pct(mean(y == 1L, na.rm=TRUE))
+  ) %>% arrange(desc(`Exact match (%)`))
+knitr::kable(tab6a, caption = "Accuracy by behavior (exact match %, unmodeled)")
+
+acc_base <- stacked_acc %>% mutate(acc = (y == 1L))
+tab6b_age <- acc_base %>%
+  group_by(age_group) %>%
+  summarise(N = n(), `Exact match (%)` = fmt_pct(mean(acc, na.rm=TRUE)), .groups="drop") %>%
+  arrange(age_group)
+knitr::kable(tab6b_age, caption = "Accuracy by age group (pooled behaviors)")
+
+tab6b_gender <- acc_base %>%
+  group_by(gender) %>%
+  summarise(N = n(), `Exact match (%)` = fmt_pct(mean(acc, na.rm=TRUE)), .groups="drop") %>%
+  arrange(gender)
+knitr::kable(tab6b_gender, caption = "Accuracy by gender (pooled behaviors)")
+
+tab6b_other <- acc_base %>%
+  mutate(renter = ifelse(is.na(renter), NA_character_, ifelse(renter==1L,"Renter","Owner")),
+         educ_baplus = ifelse(educ_baplus==1L,"BA+","<BA")) %>%
+  list(
+    Renter = group_by(., renter) %>% summarise(N=n(), `Exact match (%)`=fmt_pct(mean(acc,na.rm=TRUE))),
+    Education = group_by(., educ_baplus) %>% summarise(N=n(), `Exact match (%)`=fmt_pct(mean(acc,na.rm=TRUE))),
+    Income = group_by(., income3) %>% summarise(N=n(), `Exact match (%)`=fmt_pct(mean(acc,na.rm=TRUE))),
+    `Job change (ever)` = group_by(., jobchg_ever) %>%
+      summarise(N=n(), `Exact match (%)`=fmt_pct(mean(acc,na.rm=TRUE))) %>%
+      mutate(jobchg_ever = ifelse(is.na(jobchg_ever),"NA", ifelse(jobchg_ever==1,"Yes","No")))
+  )
+
+knitr::kable(tab6b_other$Renter, caption="Accuracy by renter status")
+knitr::kable(tab6b_other$Education, caption="Accuracy by education (BA+)")
+knitr::kable(tab6b_other$Income, caption="Accuracy by income category")
+knitr::kable(tab6b_other$`Job change (ever)`, caption="Accuracy by job change (ever)")
+
+# Stability_S by behavior (unweighted descriptives)
+tab7a <- stab_df %>%
+  group_by(behaviour) %>%
+  summarise(
+    N = n(),
+    `Mean Stability_S` = round(mean(stability_S, na.rm=TRUE), 3),
+    `SD Stability_S`   = round(sd(stability_S, na.rm=TRUE),   3),
+    `Median`           = round(stats::median(stability_S, na.rm=TRUE), 3),
+    `IQR`              = {
+      q <- stats::quantile(stability_S, c(.25,.75), na.rm=TRUE)
+      paste0(round(q[[1]],3),"–",round(q[[2]],3))
+    },
+    `Mean total_pairs` = round(mean(total_pairs, na.rm=TRUE), 2)
+  ) %>% arrange(desc(`Mean Stability_S`))
+knitr::kable(tab7a, caption = "Within-person Stability_S by behavior")
+
+# Stability_S by demographics (pooled behaviors)
+stab_base <- stab_df
+tab7b_age <- stab_base %>%
+  group_by(age_group) %>%
+  summarise(N=n(), `Mean Stability_S`=round(mean(stability_S, na.rm=TRUE),3), .groups="drop") %>%
+  arrange(age_group)
+knitr::kable(tab7b_age, caption="Table 7B. Stability_S by age group (pooled behaviors)")
+
+tab7b_gender <- stab_base %>%
+  group_by(gender) %>%
+  summarise(N=n(), `Mean Stability_S`=round(mean(stability_S, na.rm=TRUE),3), .groups="drop") %>%
+  arrange(gender)
+knitr::kable(tab7b_gender, caption="Stability_S by gender")
+
+# WFH — option & frequency distribution by wave (from stab_df rows for WFH)
+wfh_dist <- stab_df %>%
+  filter(behaviour == "WFH") %>%
+  select(n1,n2,n3,n4) %>%
+  pivot_longer(everything(), names_to="wave", values_to="cat_num") %>%
+  mutate(wave = dplyr::recode(wave, n1="W1", n2="W2", n3="W3", n4="W4"),
+         cat_lbl = dplyr::case_when(
+           cat_num == 0 ~ "No option",
+           cat_num == 1 ~ "Rare",
+           cat_num == 2 ~ "Moderate",
+           cat_num == 3 ~ "Frequent",
+           TRUE ~ NA_character_
+         )) %>% filter(!is.na(cat_lbl))
+tab8 <- wfh_dist %>%
+  count(wave, cat_lbl) %>%
+  group_by(wave) %>%
+  mutate(p = n/sum(n)) %>%
+  ungroup() %>%
+  select(-n) %>%
+  pivot_wider(names_from = cat_lbl, values_from = p) %>%
+  mutate(across(c(`No option`, Rare, Moderate, Frequent), ~ fmt_pct(.))) %>%
+  arrange(wave)
+knitr::kable(tab8, caption = "WFH option & frequency distribution by wave")
+
+# Distribution of number of perfect accuracies per respondent
+tabS1 <- panel_acc %>%
+  mutate(n_acc = rowSums(dplyr::select(., dplyr::ends_with("_acc0")), na.rm=TRUE),
+         n_ans = rowSums(dplyr::select(., dplyr::ends_with("_acc0")) +
+                         dplyr::select(., dplyr::ends_with("_wrong")), na.rm=TRUE)) %>%
+  filter(n_ans > 0) %>%
+  count(n_acc) %>%
+  mutate(`Percent` = fmt_pct(n/sum(n))) %>%
+  arrange(n_acc)
+knitr::kable(tabS1, caption = "# of behaviors with exact match (per respondent)")
+
+# Observation probability / IPW weight summary 
+if (exists("acc_risk")) {
+  tabS2 <- acc_risk %>%
+    summarise(
+      N = n(),
+      `Observed = 1 (%)` = fmt_pct(mean(observed==1L, na.rm=TRUE)),
+      `p_hat Mean` = round(mean(p_hat, na.rm=TRUE),3),
+      `p_hat SD`   = round(sd(p_hat, na.rm=TRUE),3),
+      `p_hat Q1`   = round(stats::quantile(p_hat, .25, na.rm=TRUE),3),
+      `p_hat Median`= round(stats::median(p_hat, na.rm=TRUE),3),
+      `p_hat Q3`   = round(stats::quantile(p_hat, .75, na.rm=TRUE),3),
+      `w_ipw Mean` = round(mean(w_ipw, na.rm=TRUE),3),
+      `w_ipw SD`   = round(sd(w_ipw, na.rm=TRUE),3),
+      `w_ipw Q1`   = round(stats::quantile(w_ipw, .25, na.rm=TRUE),3),
+      `w_ipw Median`= round(stats::median(w_ipw, na.rm=TRUE),3),
+      `w_ipw Q3`   = round(stats::quantile(w_ipw, .75, na.rm=TRUE),3)
+    )
+  knitr::kable(tabS2, caption = "Observation probability and IPW weight summary")
+}
+```

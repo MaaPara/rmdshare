@@ -1,0 +1,275 @@
+---
+title: "Expanded Model-Comparison Toolbox for Multiple Traits with Covariates"
+output: html_document
+---
+
+## Chunk 1: Setup and Utility Code
+```{r setup, include=FALSE}
+# set our working directory (from old code)
+setwd("C:/Users/maata/Downloads/DRSTERNER/paleoTS_project/paleoTS/paleoTS/")
+
+library(paleoTS)
+library(stats)
+library(ggplot2)
+devtools::load_all()  
+
+# function for micro-evolutionary parameters (unchanged from old attempt)
+deriveMicroParams <- function(alpha_value, variance_step1, variance_step2, heritability_levels = c(0.1, 0.7)) {
+  effective_population <- heritability_levels * variance_step2 / variance_step1
+  omega_squared <- variance_step2 * (heritability_levels / alpha_value - 1)
+  fit_ratio <- dnorm(3 * sqrt(variance_step2), 0, sqrt(omega_squared)) /
+               dnorm(0, 0, sqrt(omega_squared))
+  half_life_time <- log(2) / unname(alpha_value)
+  
+  micro_table <- rbind(effective_population, omega_squared, fit_ratio)
+  colnames(micro_table) <- paste0("h", heritability_levels)
+  rownames(micro_table) <- c("Effective_Population", "Omega_Squared", "Fit_Ratio")
+  
+  results <- list(table = micro_table, half_life = half_life_time)
+  return(results)
+}
+```
+
+```{r}
+#   this is our main function to fit all combos: 
+#   base models: Stasis, URW, GRW, OU, ACDC
+#   plus 3 versions of covOU: (insolation only, pollen only, both)
+#   we'll store them all, compute logL & AICc, then output a single table.
+
+fitAllCovariateCombos <- function(y, Z_inso, Z_poll, Z_both) {
+  
+  # 1) Base models
+  stasis_fit <- opt.ssm.Stasis(y)
+  urw_fit    <- opt.ssm.URW(y)
+  grw_fit    <- opt.ssm.GRW(y)
+  ou_fit     <- opt.ssm.OU(y)
+  acdc_fit   <- opt.ssm.ACDC(y)
+  
+  # 2) covOU with single/both covariates (tryCatch to skip errors)
+  covOU_inso  <- tryCatch(opt.ssm.covOU(y, Z_inso,  pool = FALSE), error = function(e) NULL)
+  covOU_poll  <- tryCatch(opt.ssm.covOU(y, Z_poll,  pool = FALSE), error = function(e) NULL)
+  covOU_both  <- tryCatch(opt.ssm.covOU(y, Z_both,  pool = FALSE), error = function(e) NULL)
+  
+  # combine all fits into a named list
+  model_list <- list(
+    Stasis     = stasis_fit,
+    URW        = urw_fit,
+    GRW        = grw_fit,
+    OU         = ou_fit,
+    ACDC       = acdc_fit,
+    covOU_inso = covOU_inso,
+    covOU_poll = covOU_poll,
+    covOU_both = covOU_both
+  )
+  
+  # build the table
+  results <- data.frame(
+    Model = character(),
+    logL  = numeric(),
+    K     = numeric(),
+    AICc  = numeric(),
+    stringsAsFactors = FALSE
+  )
+  
+  # we need the sample size (n) for AICc
+  n <- length(y$mm)
+  
+  # 3) loop over the model fits
+  for (nm in names(model_list)) {a
+    fit_obj <- model_list[[nm]]
+    if (is.null(fit_obj)) next  # skip if it failed or is NULL
+    
+    logL_val <- fit_obj$logL
+    K_val <- fit_obj$K
+    
+    # AICc formula in paleoTS style
+    AICc_val <- -2*logL_val + 2*K_val + (2*K_val*(K_val+1)) / (n - K_val - 1)
+    
+    results <- rbind(
+      results,
+      data.frame(
+        Model = nm,
+        logL  = logL_val,
+        K     = K_val,
+        AICc  = AICc_val,
+        stringsAsFactors = FALSE
+      )
+    )
+  }
+  
+  # reorder by best (lowest) AICc
+  results <- results[order(results$AICc), ]
+  
+  # compute deltaAICc & weight
+  minAICc <- results$AICc[1]
+  results$deltaAICc <- results$AICc - minAICc
+  relLik <- exp(-0.5 * results$deltaAICc)
+  results$weight <- relLik / sum(relLik)
+  
+  return(results)
+}
+```
+
+# Chunk 2: Read Diatoms (Valve Diameter) and Covariates
+```{r}
+# 1) read diatom data (valve diameter)
+diatom_data <- read.table(
+  file = "C:/Users/maata/Downloads/DRSTERNER/Theriot et al 2006 dia.txt",
+  header = TRUE, sep = "\t"
+)
+diatom_series <- as.paleoTS(
+  mm = diatom_data$mm,
+  vv = diatom_data$vv,
+  nn = diatom_data$N,
+  tt = diatom_data$age,
+  label = "diatoms"
+)
+log_trait_diatoms <- ln.paleoTS(diatom_series)
+
+# 2) read pollen data
+pollen_data <- read.csv(
+  file = "C:/Users/maata/Downloads/DRSTERNER/Theriot2006-PinusContortusPollenData.csv",
+  header = TRUE, skip = 3
+)
+pollen_age <- pollen_data[,1]
+pollen_prop <- pollen_data[,2] / 100   # proportion
+
+# 3) read insolation data
+insolation_raw <- read.table(
+  file = "C:/Users/maata/Downloads/DRSTERNER/inso_June.txt",
+  header = TRUE
+)
+colnames(insolation_raw) <- c("age_ky", "insolation")
+insol_ages  <- -insolation_raw$age_ky * 1000
+insol_value <- insolation_raw$insolation
+
+# 4) times in the diatom data
+actual_ages_diatoms <- diatom_series$start.age - diatom_series$tt
+
+# 5) interpolate pollen & insolation
+pollen_interp_diatoms <- approx(pollen_age, pollen_prop, xout = actual_ages_diatoms, rule=2)
+insol_interp_diatoms  <- approx(insol_ages,  insol_value,  xout = actual_ages_diatoms, rule=2)
+
+# 6) center them
+pollen_centered_diatoms <- pollen_interp_diatoms$y - mean(pollen_interp_diatoms$y)
+insol_centered_diatoms  <- insol_interp_diatoms$y  - mean(insol_interp_diatoms$y)
+
+# 7) create single-cov matrices + both
+Z_diatoms_inso <- matrix(insol_centered_diatoms, ncol=1)
+Z_diatoms_poll <- matrix(pollen_centered_diatoms, ncol=1)
+Z_diatoms_both <- cbind(insol_centered_diatoms, pollen_centered_diatoms)
+```
+
+# Chunk 3: Read Ribs Data and Covariates
+```{r}
+# 1) read ribs data
+ribs_data <- read.table(
+  file = "C:/Users/maata/Downloads/DRSTERNER/Theriot et al 2006 ribs.txt",
+  header = TRUE
+)
+ribs_series <- as.paleoTS(
+  mm = ribs_data$mm,
+  vv = ribs_data$vv,
+  nn = ribs_data$N,
+  tt = ribs_data$age,
+  label = "ribs"
+)
+log_trait_ribs <- ln.paleoTS(ribs_series)
+
+# same approach for ages
+actual_ages_ribs <- ribs_series$start.age - ribs_series$tt
+
+pollen_interp_ribs <- approx(pollen_age, pollen_prop, xout = actual_ages_ribs, rule=2)
+insol_interp_ribs  <- approx(insol_ages,  insol_value,  xout = actual_ages_ribs, rule=2)
+
+pollen_centered_ribs <- pollen_interp_ribs$y - mean(pollen_interp_ribs$y)
+insol_centered_ribs  <- insol_interp_ribs$y  - mean(insol_interp_ribs$y)
+
+Z_ribs_inso <- matrix(insol_centered_ribs, ncol=1)
+Z_ribs_poll <- matrix(pollen_centered_ribs, ncol=1)
+Z_ribs_both <- cbind(insol_centered_ribs, pollen_centered_ribs)
+```
+
+# Chunk 4: Read Spines Data and Covariates
+```{r}
+# 1) read spines data
+spines_data <- read.table(
+  file = "C:/Users/maata/Downloads/DRSTERNER/Theriot et al 2006 spines.txt",
+  header = TRUE
+)
+spines_series <- as.paleoTS(
+  mm = spines_data$mm,
+  vv = spines_data$vv,
+  nn = spines_data$N,
+  tt = spines_data$age,
+  label = "spines"
+)
+log_trait_spines <- ln.paleoTS(spines_series)
+
+# same approach for ages
+actual_ages_spines <- spines_series$start.age - spines_series$tt
+
+pollen_interp_spines <- approx(pollen_age, pollen_prop, xout = actual_ages_spines, rule=2)
+insol_interp_spines  <- approx(insol_ages,  insol_value,  xout = actual_ages_spines, rule=2)
+
+pollen_centered_spines <- pollen_interp_spines$y - mean(pollen_interp_spines$y)
+insol_centered_spines  <- insol_interp_spines$y  - mean(insol_interp_spines$y)
+
+Z_spines_inso <- matrix(insol_centered_spines, ncol=1)
+Z_spines_poll <- matrix(pollen_centered_spines, ncol=1)
+Z_spines_both <- cbind(insol_centered_spines, pollen_centered_spines)
+```
+
+# Chunk 5: Fit All Models and Covariate Combos for Each Trait
+```{r}
+# we'll do diatoms, ribs, spines each with
+# single-cov: (insolation only), (pollen only), 
+# both-cov:   (insolation+pollen),
+# plus the base models (Stasis,URW,GRW,OU,ACDC).
+
+diatoms_results <- fitAllCovariateCombos(
+  y       = log_trait_diatoms,
+  Z_inso  = Z_diatoms_inso,
+  Z_poll  = Z_diatoms_poll,
+  Z_both  = Z_diatoms_both
+)
+diatoms_results$Trait <- "Diatoms"
+
+ribs_results <- fitAllCovariateCombos(
+  y       = log_trait_ribs,
+  Z_inso  = Z_ribs_inso,
+  Z_poll  = Z_ribs_poll,
+  Z_both  = Z_ribs_both
+)
+ribs_results$Trait <- "Ribs"
+
+spines_results <- fitAllCovariateCombos(
+  y       = log_trait_spines,
+  Z_inso  = Z_spines_inso,
+  Z_poll  = Z_spines_poll,
+  Z_both  = Z_spines_both
+)
+spines_results$Trait <- "Spines"
+
+# combine
+all_results <- rbind(diatoms_results, ribs_results, spines_results)
+# re-order for clarity
+all_results <- all_results[order(all_results$Trait, all_results$AICc), ]
+
+cat("\n--- Combined Table of Model Fits (All Traits, All Covariate Combos) ---\n")
+print(all_results, row.names=FALSE)
+```
+
+# Chunk 6: Interpretation
+```{r}
+
+best_per_trait <- all_results %>%
+  group_by(Trait) %>%
+  slice_min(AICc, n=1)
+
+cat("\n--- BEST MODEL PER TRAIT ---\n")
+print(best_per_trait)
+
+```
+
+

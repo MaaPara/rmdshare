@@ -1,0 +1,334 @@
+---
+title: "WFH Frequency Expectation Analysis: Stability & Trajectory Visualizations"
+author: "Your Name"
+date: "2025-02-19"
+output: html_document
+---
+
+```{r}
+# Increase printed output for tibbles
+options(tibble.print_max = Inf, tibble.print_min = Inf)
+```
+
+# Libraries
+```{r}
+# Function to load (and install if necessary) packages
+load_or_install <- function(pkg) {
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+packages <- c("tidyverse", "knitr", "kableExtra", "MASS", "ggalluvial", "ggmosaic")
+invisible(lapply(packages, load_or_install))
+
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(MASS)
+library(ggalluvial)
+library(ggmosaic)
+```
+
+# Data Loading and Merge
+```{r}
+# Load datasets (update file paths if necessary)
+wave1 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", show_col_types = FALSE)
+wave2 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", show_col_types = FALSE)
+wave3 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", show_col_types = FALSE)
+
+# Ensure consistent respondent ID format
+wave1$resp_id <- trimws(as.character(wave1$resp_id))
+wave2$resp_id <- trimws(as.character(wave2$resp_id))
+wave3$resp_id <- trimws(as.character(wave3$resp_id))
+
+# Merge datasets using full joins and remove duplicate respondents
+merged_data <- wave1 %>%
+  full_join(wave2, by = "resp_id", suffix = c("_w1", "_w2")) %>%
+  full_join(wave3, by = "resp_id", suffix = c("", "_w3")) %>%
+  distinct(resp_id, .keep_all = TRUE)
+```
+
+# Homogenization for WFH Frequency Expectation Variables
+```{r}
+# Define a homogenization function that groups responses into:
+# Frequent: "Every day", "A few times/week"
+# Moderate: "Once/week", "A few times/month"
+# Rare/Never: "A few times/year", "Never"
+# Convert "Question not displayed to respondent" and "Seen but unanswered" to NA.
+homogenize_wfh_freq <- function(response) {
+  case_when(
+    response %in% c("Every day", "A few times/week") ~ "Frequent",
+    response %in% c("Once/week", "A few times/month") ~ "Moderate",
+    response %in% c("A few times/year", "Never") ~ "Rare/Never",
+    response %in% c("Question not displayed to respondent", "Seen but unanswered") ~ NA_character_,
+    TRUE ~ NA_character_
+  )
+}
+
+# Apply the homogenization function to the new variables.
+merged_data <- merged_data %>%
+  mutate(
+    wfh_freq_exp_harm_homogenized = homogenize_wfh_freq(wfh_freq_exp_harm),
+    w2_wfh_freq_exp_homogenized   = homogenize_wfh_freq(w2_wfh_freq_exp),
+    w3_wfh_freq_expect_homogenized = homogenize_wfh_freq(w3_wfh_freq_expect)
+  )
+```
+
+# (Optional) Display Unique Values of New Homogenized Variables
+```{r}
+cat("Unique values for Wave 1 (wfh_freq_exp_harm_homogenized):\n")
+print(unique(merged_data$wfh_freq_exp_harm_homogenized))
+
+cat("\nUnique values for Wave 2 (w2_wfh_freq_exp_homogenized):\n")
+print(unique(merged_data$w2_wfh_freq_exp_homogenized))
+
+cat("\nUnique values for Wave 3 (w3_wfh_freq_expect_homogenized):\n")
+print(unique(merged_data$w3_wfh_freq_expect_homogenized))
+```
+
+# Stability Calculation Functions
+```{r}
+# For three-wave stability (if needed later)
+compute_stability_for_trio <- function(data, var_names, map_function, prefix) {
+  data %>%
+    mutate(
+      numeric_wave1 = sapply(.data[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.data[[var_names[2]]], map_function),
+      numeric_wave3 = sapply(.data[[var_names[3]]], map_function)
+    ) %>%
+    mutate(
+      !!paste0(prefix, "_strict") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) return(NA_integer_)
+        else if(max(abs(diff(vec))) == 0) return(1) else return(3)
+      }, numeric_wave1, numeric_wave2, numeric_wave3),
+      !!paste0(prefix, "_lenient") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) return(NA_integer_)
+        else if(max(abs(diff(vec))) == 0) return(1)
+        else if(max(abs(diff(vec))) == 1) return(2) else return(3)
+      }, numeric_wave1, numeric_wave2, numeric_wave3)
+    ) %>%
+    dplyr::select(-all_of(c("numeric_wave1", "numeric_wave2", "numeric_wave3")))
+}
+
+# For two-wave stability calculation
+compute_stability_two_wave <- function(data, var_names, map_function, prefix) {
+  data %>%
+    mutate(
+      numeric_wave1 = sapply(.data[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.data[[var_names[2]]], map_function)
+    ) %>%
+    mutate(
+      diff = abs(numeric_wave2 - numeric_wave1),
+      !!paste0(prefix, "_lenient") := case_when(
+        diff == 0 ~ 1,
+        diff == 1 ~ 2,
+        diff > 1 ~ 3
+      )
+    ) %>%
+    dplyr::select(-all_of(c("numeric_wave1", "numeric_wave2", "diff")))
+}
+
+# Mapping function: we use the binary mapping function from before.
+# (Note: For these frequency expectations you may want to use map_high_moderate.)
+map_high_moderate <- function(response) {
+  case_when(
+    response == "Frequent" ~ 3,
+    response == "Moderate" ~ 2,
+    response == "Rare/Never" ~ 1,
+    TRUE ~ NA_real_
+  )
+}
+```
+
+# Section A: WFH Frequency Expectation Analysis – All Three Waves
+```{r}
+# Filter for non-missing responses across all three waves and create a trajectory variable.
+wfh_freq_data <- merged_data %>%
+  filter(!is.na(wfh_freq_exp_harm_homogenized),
+         !is.na(w2_wfh_freq_exp_homogenized),
+         !is.na(w3_wfh_freq_expect_homogenized)) %>%
+  mutate(trajectory = paste(wfh_freq_exp_harm_homogenized,
+                            w2_wfh_freq_exp_homogenized,
+                            w3_wfh_freq_expect_homogenized,
+                            sep = "-"))
+
+# Compute a three-wave stability measure using map_high_moderate
+wfh_freq_data <- compute_stability_for_trio(wfh_freq_data,
+                                            c("wfh_freq_exp_harm_homogenized",
+                                              "w2_wfh_freq_exp_homogenized",
+                                              "w3_wfh_freq_expect_homogenized"),
+                                            map_high_moderate,
+                                            "WFH_freq_stability")
+
+# Convert the resulting stability outcome to a factor
+wfh_freq_data$WFH_freq_stability_lenient <- as.factor(wfh_freq_data$WFH_freq_stability_lenient)
+
+# Overall summary for 3-wave
+overall_summary_wfh_freq <- wfh_freq_data %>% 
+  group_by(WFH_freq_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("Overall Summary of WFH Frequency Stability (3-wave):\n")
+print(overall_summary_wfh_freq)
+
+# Trajectory distribution for 3-wave
+wfh_freq_trails <- wfh_freq_data %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Frequency Trajectory Distribution (3-wave):\n")
+print(wfh_freq_trails)
+
+# Bar chart for overall stability (3-wave)
+p_bar_wfh_freq <- ggplot(overall_summary_wfh_freq, aes(x = factor(WFH_freq_stability_lenient, levels = c(1,2,3)),
+                                                       y = percent,
+                                                       fill = factor(WFH_freq_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Frequency Stability",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH Frequency, 3-wave)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_wfh_freq)
+
+# Alluvial diagram for 3-wave trajectories
+wfh_freq_plot_data <- wfh_freq_data %>% 
+  separate(trajectory, into = c("Wave1", "Wave2", "Wave3"), sep = "-")
+levels_wfh_freq <- levels(as.factor(wfh_freq_data$WFH_freq_stability_lenient))
+for (lvl in levels_wfh_freq) {
+  p_alluvial <- wfh_freq_plot_data %>% 
+    filter(WFH_freq_stability_lenient == lvl) %>%
+    ggplot(aes(axis1 = Wave1, axis2 = Wave2, axis3 = Wave3)) +
+    scale_x_discrete(limits = c("Wave 1", "Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+    xlab("Survey Wave") +
+    geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+    geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+    geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+               size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+    theme_classic(base_size = 14) +
+    ggtitle(paste("Alluvial Diagram for WFH Frequency (3-wave), Stability Level", lvl))
+  print(p_alluvial)
+}
+```
+
+# Section B: WFH Frequency Expectation Analysis – Waves 1 & 2 Only
+```{r}
+# Filter for non-missing responses in Waves 1 and 2; create a trajectory variable.
+wfh_freq_w12 <- merged_data %>%
+  filter(!is.na(wfh_freq_exp_harm_homogenized), !is.na(w2_wfh_freq_exp_homogenized)) %>%
+  mutate(trajectory = paste(wfh_freq_exp_harm_homogenized, w2_wfh_freq_exp_homogenized, sep = "-"))
+
+# Compute two-wave stability measure using map_high_moderate
+wfh_freq_w12 <- compute_stability_two_wave(wfh_freq_w12,
+                                           c("wfh_freq_exp_harm_homogenized", "w2_wfh_freq_exp_homogenized"),
+                                           map_high_moderate,
+                                           "WFH_freq_stability")
+wfh_freq_w12$WFH_freq_stability_lenient <- as.factor(wfh_freq_w12$WFH_freq_stability_lenient)
+
+# Overall summary (Waves 1 & 2)
+overall_summary_wfh_freq_w12 <- wfh_freq_w12 %>% 
+  group_by(WFH_freq_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nOverall Summary of WFH Frequency Stability (Waves 1 & 2):\n")
+print(overall_summary_wfh_freq_w12)
+
+# Trajectory distribution (Waves 1 & 2)
+wfh_freq_w12_trails <- wfh_freq_w12 %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Frequency Trajectory Distribution (Waves 1 & 2):\n")
+print(wfh_freq_w12_trails)
+
+# Bar chart for overall stability (Waves 1 & 2)
+p_bar_wfh_freq_w12 <- ggplot(overall_summary_wfh_freq_w12, aes(x = factor(WFH_freq_stability_lenient, levels = c(1,2,3)),
+                                                              y = percent,
+                                                              fill = factor(WFH_freq_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Frequency Stability",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH Frequency, Waves 1 & 2)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_wfh_freq_w12)
+
+# Alluvial diagram for Waves 1 & 2
+wfh_freq_w12_plot <- wfh_freq_w12 %>% separate(trajectory, into = c("Wave1", "Wave2"), sep = "-")
+p_alluvial_wfh_freq_w12 <- ggplot(wfh_freq_w12_plot, aes(axis1 = Wave1, axis2 = Wave2)) +
+  scale_x_discrete(limits = c("Wave 1", "Wave 2"), expand = c(0.15, 0.15)) +
+  xlab("Survey Wave") +
+  geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+  geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+  geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+             size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+  theme_classic(base_size = 14) +
+  ggtitle("Alluvial Diagram for WFH Frequency (Waves 1 & 2)")
+print(p_alluvial_wfh_freq_w12)
+```
+
+# Section C: WFH Frequency Expectation Analysis – Waves 2 & 3 Only
+```{r}
+# Filter for non-missing responses in Waves 2 and 3; create a trajectory variable.
+wfh_freq_w23 <- merged_data %>%
+  filter(!is.na(w2_wfh_freq_exp_homogenized), !is.na(w3_wfh_freq_expect_homogenized)) %>%
+  mutate(trajectory = paste(w2_wfh_freq_exp_homogenized, w3_wfh_freq_expect_homogenized, sep = "-"))
+
+# Compute two-wave stability measure using map_high_moderate
+wfh_freq_w23 <- compute_stability_two_wave(wfh_freq_w23,
+                                           c("w2_wfh_freq_exp_homogenized", "w3_wfh_freq_expect_homogenized"),
+                                           map_high_moderate,
+                                           "WFH_freq_stability")
+wfh_freq_w23$WFH_freq_stability_lenient <- as.factor(wfh_freq_w23$WFH_freq_stability_lenient)
+
+# Overall summary (Waves 2 & 3)
+overall_summary_wfh_freq_w23 <- wfh_freq_w23 %>% 
+  group_by(WFH_freq_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nOverall Summary of WFH Frequency Stability (Waves 2 & 3):\n")
+print(overall_summary_wfh_freq_w23)
+
+# Trajectory distribution (Waves 2 & 3)
+wfh_freq_w23_trails <- wfh_freq_w23 %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Frequency Trajectory Distribution (Waves 2 & 3):\n")
+print(wfh_freq_w23_trails)
+
+# Bar chart for overall stability (Waves 2 & 3)
+p_bar_wfh_freq_w23 <- ggplot(overall_summary_wfh_freq_w23, aes(x = factor(WFH_freq_stability_lenient, levels = c(1,2,3)),
+                                                              y = percent,
+                                                              fill = factor(WFH_freq_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Frequency Stability",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH Frequency, Waves 2 & 3)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_wfh_freq_w23)
+
+# Two-wave alluvial diagram for Waves 2 & 3
+wfh_freq_w23_plot <- wfh_freq_w23 %>% separate(trajectory, into = c("Wave2", "Wave3"), sep = "-")
+p_alluvial_wfh_freq_w23 <- ggplot(wfh_freq_w23_plot, aes(axis1 = Wave2, axis2 = Wave3)) +
+  scale_x_discrete(limits = c("Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+  xlab("Survey Wave") +
+  geom_alluvium(aes(fill = Wave2), width = 0.15, alpha = 0.85) +
+  geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+  geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+             size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+  theme_classic(base_size = 14) +
+  ggtitle("Alluvial Diagram for WFH Frequency (Waves 2 & 3)")
+print(p_alluvial_wfh_freq_w23)
+```
+

@@ -1,0 +1,400 @@
+---
+title: "Ordinal Logistic Regression & Advanced Trajectory Visualizations for Expectation Stability (Restaurant Pickup)"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: kable
+---
+
+```{r, include=FALSE}
+options(tibble.print_max = Inf, tibble.print_min = Inf)
+```
+
+# Setup & Libraries
+```{r}
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(MASS)       # for ordinal logistic regression (polr)
+library(ggalluvial)
+library(ggmosaic)   # for mosaic plots
+```
+
+# Data Loading and Merge
+```{r}
+# Load datasets
+wave1 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", show_col_types = FALSE)
+wave2 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", show_col_types = FALSE)
+wave3 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", show_col_types = FALSE)
+
+# Ensure consistent respondent ID format
+wave1$resp_id <- trimws(as.character(wave1$resp_id))
+wave2$resp_id <- trimws(as.character(wave2$resp_id))
+wave3$resp_id <- trimws(as.character(wave3$resp_id))
+
+# Merge the datasets using full joins
+merged_data <- wave1 %>%
+  full_join(wave2, by = "resp_id", suffix = c("_w1", "_w2")) %>%
+  full_join(wave3, by = "resp_id", suffix = c("", "_w3"))
+```
+
+# Homogenization for Restaurant Pickup
+```{r}
+# Function to homogenize high/moderate frequency responses
+homogenize_high_moderate <- function(response) {
+  case_when(
+    response == "Every day" ~ "Frequent",
+    response == "A few times/week" ~ "Frequent",
+    response == "A few times a week" ~ "Frequent",
+    response == "A few times/month" ~ "Moderate",
+    response == "A few times a month" ~ "Moderate",
+    response == "A few times/year" ~ "Rare/Never",
+    response == "A few times a year" ~ "Rare/Never",
+    response == "Never" ~ "Rare/Never",
+    response %in% c("Variable not available in datasource", "Seen but unanswered") ~ NA_character_,
+    is.na(response) ~ NA_character_,
+    TRUE ~ "Unknown"
+  )
+}
+
+# Apply the homogenization function to a set of variables
+apply_homogenization_high_moderate <- function(data, variables) {
+  for (variable in variables) {
+    data <- data %>%
+      mutate(!!paste0(variable, "_homogenized") := homogenize_high_moderate(!!sym(variable)))
+  }
+  return(data)
+}
+
+# Define the Restaurant Pickup variables
+pickup_vars <- c(
+  "shdi_exp_restaurant_pickup_w1b", 
+  "w2_shdi_exp_restaurant_pickup", 
+  "w3_shdi_exp_restaurant_pickup"
+)
+
+# Apply homogenization to Restaurant Pickup variables
+merged_data <- apply_homogenization_high_moderate(merged_data, pickup_vars)
+```
+
+# Mapping Homogenized Responses to Numeric Scores
+```{r}
+map_high_moderate <- function(response) {
+  case_when(
+    response == "Frequent" ~ 3,
+    response == "Moderate" ~ 2,
+    response == "Rare/Never" ~ 1,
+    TRUE ~ NA_real_
+  )
+}
+```
+
+# Stability Calculation Functions
+```{r}
+compute_stability_for_trio <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.[[var_names[2]]], map_function),
+      numeric_wave3 = sapply(.[[var_names[3]]], map_function)
+    ) %>%
+    mutate(
+      !!paste0(prefix, "_strict") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) {
+          return(NA_integer_)
+        } else {
+          diffs <- abs(diff(vec))
+          if(max(diffs) == 0) return(1) else return(3)
+        }
+      }, numeric_wave1, numeric_wave2, numeric_wave3),
+      !!paste0(prefix, "_lenient") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) {
+          return(NA_integer_)
+        } else {
+          diffs <- abs(diff(vec))
+          if(max(diffs) == 0) {
+            return(1)
+          } else if(max(diffs) == 1) {
+            return(2)
+          } else {
+            return(3)
+          }
+        }
+      }, numeric_wave1, numeric_wave2, numeric_wave3)
+    ) %>%
+    dplyr::select(-numeric_wave1, -numeric_wave2, -numeric_wave3)
+  return(data)
+}
+
+compute_stability_two_wave <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.[[var_names[2]]], map_function)
+    ) %>%
+    mutate(
+      diff = abs(numeric_wave2 - numeric_wave1),
+      !!paste0(prefix, "_lenient") := case_when(
+        diff == 0 ~ 1,
+        diff == 1 ~ 2,
+        diff > 1 ~ 3
+      )
+    ) %>%
+    dplyr::select(-numeric_wave1, -numeric_wave2, -diff)
+  return(data)
+}
+```
+
+# Extracting Demographic Variables
+```{r}
+merged_data <- merged_data %>%
+  mutate(
+    moved_houses = case_when(
+      home_move %in% c("Yes, to a new metropolitan area", "Yes, within the same metropolitan area") ~ 1,
+      home_move == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    changed_jobs = case_when(
+      job_change == "Yes" ~ 1,
+      job_change == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    age = as.numeric(age),
+    age_group = case_when(
+      age < 30 ~ "Under 30",
+      age >= 30 & age <= 50 ~ "30-50",
+      age > 50 ~ "Over 50",
+      TRUE ~ "Unknown"
+    ),
+    gender = case_when(
+      gender %in% c("Male", "Female") ~ gender,
+      TRUE ~ NA_character_
+    ),
+    renter_status = case_when(
+      tenure_harm == "Rent" ~ "Renter",
+      tenure_harm %in% c("Own without a mortgage", "Own with a mortgage") ~ "Owner",
+      TRUE ~ "Other"
+    )
+  )
+```
+
+# Analysis for Restaurant Pickup (Three-Wave Participants)
+```{r}
+three_wave_pickup <- merged_data %>%
+  filter(!is.na(shdi_exp_restaurant_pickup_w1b_homogenized),
+         !is.na(w2_shdi_exp_restaurant_pickup_homogenized),
+         !is.na(w3_shdi_exp_restaurant_pickup_homogenized)) %>%
+  mutate(trajectory = paste(shdi_exp_restaurant_pickup_w1b_homogenized,
+                            w2_shdi_exp_restaurant_pickup_homogenized,
+                            w3_shdi_exp_restaurant_pickup_homogenized,
+                            sep = "-"))
+
+three_wave_pickup <- compute_stability_for_trio(three_wave_pickup,
+                                                c("shdi_exp_restaurant_pickup_w1b_homogenized",
+                                                  "w2_shdi_exp_restaurant_pickup_homogenized",
+                                                  "w3_shdi_exp_restaurant_pickup_homogenized"),
+                                                map_high_moderate,
+                                                "Pickup_stability")
+
+overall_summary_pickup <- three_wave_pickup %>%
+  group_by(Pickup_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Three-Wave Restaurant Pickup: Overall Stability Summary ---\n")
+print(overall_summary_pickup)
+
+composition_pickup <- three_wave_pickup %>%
+  group_by(Pickup_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Pickup_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Pickup_stability_lenient, desc(count))
+
+cat("\n--- Three-Wave Restaurant Pickup: Trajectory Composition ---\n")
+print(composition_pickup)
+```
+
+# Ordinal Logistic Regression for Restaurant Pickup (Three-Wave)
+```{r}
+three_wave_pickup <- three_wave_pickup %>%
+  mutate(Pickup_stability_lenient = factor(Pickup_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_three_wave_pickup <- polr(Pickup_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                                data = three_wave_pickup, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Three-Wave Restaurant Pickup) ---\n")
+summary(model_three_wave_pickup)
+
+ctable_pickup <- coef(summary(model_three_wave_pickup))
+pvals_pickup <- pnorm(abs(ctable_pickup[, "t value"]), lower.tail = FALSE) * 2
+ctable_pickup <- cbind(ctable_pickup, "p value" = round(pvals_pickup, 4))
+knitr::kable(ctable_pickup, caption = "Ordinal Logistic Regression Coefficients (Three-Wave Restaurant Pickup)")
+```
+
+# Analysis for Restaurant Pickup (Waves 1 & 2 Participants)
+```{r}
+waves12_pickup <- merged_data %>%
+  filter(!is.na(shdi_exp_restaurant_pickup_w1b_homogenized),
+         !is.na(w2_shdi_exp_restaurant_pickup_homogenized)) %>%
+  mutate(trajectory = paste(shdi_exp_restaurant_pickup_w1b_homogenized,
+                            w2_shdi_exp_restaurant_pickup_homogenized,
+                            sep = "-"))
+
+waves12_pickup <- compute_stability_two_wave(waves12_pickup,
+                                               c("shdi_exp_restaurant_pickup_w1b_homogenized",
+                                                 "w2_shdi_exp_restaurant_pickup_homogenized"),
+                                               map_high_moderate,
+                                               "Pickup_stability")
+
+overall_summary_w12_pickup <- waves12_pickup %>%
+  group_by(Pickup_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Waves 1 & 2 Restaurant Pickup: Overall Stability Summary ---\n")
+print(overall_summary_w12_pickup)
+
+composition_w12_pickup <- waves12_pickup %>%
+  group_by(Pickup_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Pickup_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Pickup_stability_lenient, desc(count))
+
+cat("\n--- Waves 1 & 2 Restaurant Pickup: Trajectory Composition ---\n")
+print(composition_w12_pickup)
+
+waves12_pickup <- waves12_pickup %>%
+  mutate(Pickup_stability_lenient = factor(Pickup_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_w12_pickup <- polr(Pickup_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                         data = waves12_pickup, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Waves 1 & 2 Restaurant Pickup) ---\n")
+summary(model_w12_pickup)
+
+ctable_w12_pickup <- coef(summary(model_w12_pickup))
+pvals_w12_pickup <- pnorm(abs(ctable_w12_pickup[, "t value"]), lower.tail = FALSE) * 2
+ctable_w12_pickup <- cbind(ctable_w12_pickup, "p value" = round(pvals_w12_pickup, 4))
+knitr::kable(ctable_w12_pickup, caption = "Ordinal Logistic Regression Coefficients (Waves 1 & 2 Restaurant Pickup)")
+```
+
+# Analysis for Restaurant Pickup (Waves 2 & 3 Participants)
+```{r}
+waves23_pickup <- merged_data %>%
+  filter(!is.na(w2_shdi_exp_restaurant_pickup_homogenized),
+         !is.na(w3_shdi_exp_restaurant_pickup_homogenized)) %>%
+  mutate(trajectory = paste(w2_shdi_exp_restaurant_pickup_homogenized,
+                            w3_shdi_exp_restaurant_pickup_homogenized,
+                            sep = "-"))
+
+waves23_pickup <- compute_stability_two_wave(waves23_pickup,
+                                               c("w2_shdi_exp_restaurant_pickup_homogenized",
+                                                 "w3_shdi_exp_restaurant_pickup_homogenized"),
+                                               map_high_moderate,
+                                               "Pickup_stability")
+
+overall_summary_w23_pickup <- waves23_pickup %>%
+  group_by(Pickup_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Waves 2 & 3 Restaurant Pickup: Overall Stability Summary ---\n")
+print(overall_summary_w23_pickup)
+
+composition_w23_pickup <- waves23_pickup %>%
+  group_by(Pickup_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Pickup_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Pickup_stability_lenient, desc(count))
+
+cat("\n--- Waves 2 & 3 Restaurant Pickup: Trajectory Composition ---\n")
+print(composition_w23_pickup)
+
+waves23_pickup <- waves23_pickup %>%
+  mutate(Pickup_stability_lenient = factor(Pickup_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_w23_pickup <- polr(Pickup_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                         data = waves23_pickup, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Waves 2 & 3 Restaurant Pickup) ---\n")
+summary(model_w23_pickup)
+
+ctable_w23_pickup <- coef(summary(model_w23_pickup))
+pvals_w23_pickup <- pnorm(abs(ctable_w23_pickup[, "t value"]), lower.tail = FALSE) * 2
+ctable_w23_pickup <- cbind(ctable_w23_pickup, "p value" = round(pvals_w23_pickup, 4))
+knitr::kable(ctable_w23_pickup, caption = "Ordinal Logistic Regression Coefficients (Waves 2 & 3 Restaurant Pickup)")
+```
+
+# Graphs for Restaurant Pickup
+```{r}
+p1 <- ggplot(overall_summary_pickup, aes(x = factor(Pickup_stability_lenient, levels = c(1,2,3)),
+                                          y = percent,
+                                          fill = factor(Pickup_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "Stability Level",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (Three-Wave Restaurant Pickup)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p1)
+
+# Split the trajectory into individual waves
+three_wave_plot_data <- three_wave_pickup %>%
+  separate(trajectory, into = c("Wave1", "Wave2", "Wave3"), sep = "-")
+
+levels_stability <- levels(three_wave_plot_data$Pickup_stability_lenient)
+for (lvl in levels_stability) {
+  p <- three_wave_plot_data %>%
+    filter(Pickup_stability_lenient == lvl) %>%
+    ggplot(aes(axis1 = Wave1, axis2 = Wave2, axis3 = Wave3)) +
+    scale_x_discrete(limits = c("Wave 1", "Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+    xlab("Survey Wave") +
+    geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+    geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+    geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+               size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+    theme_classic(base_size = 14) +
+    ggtitle(paste("Alluvial Diagram for Restaurant Pickup, Stability Level", lvl))
+  print(p)
+}
+
+ctable_pickup <- coef(summary(model_three_wave_pickup))
+pvals_pickup <- pnorm(abs(ctable_pickup[, "t value"]), lower.tail = FALSE) * 2
+ctable_pickup <- cbind(ctable_pickup, "p value" = round(pvals_pickup, 4))
+coef_df <- as.data.frame(ctable_pickup)
+coef_df$term <- rownames(coef_df)
+coef_df <- coef_df %>% filter(!grepl("\\|", term))
+coef_df <- coef_df %>%
+  mutate(OR = exp(Value),
+         lower = exp(Value - 1.96 * `Std. Error`),
+         upper = exp(Value + 1.96 * `Std. Error`))
+p3 <- ggplot(coef_df, aes(x = OR, y = reorder(term, OR))) +
+  geom_point(size = 3, color = "#1b9e77") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2, color = "#7570b3") +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") +
+  scale_x_log10() +
+  labs(x = "Odds Ratio (log scale)", y = "Predictor",
+       title = "Forest Plot: Demographic Predictors (Three-Wave Restaurant Pickup)") +
+  theme_minimal(base_size = 14)
+print(p3)
+```
+
+
+

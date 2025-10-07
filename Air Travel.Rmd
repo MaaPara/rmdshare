@@ -1,0 +1,510 @@
+---
+title: "WFH Analysis: Expectation Stability & Trajectory Visualizations"
+author: "Your Name"
+date: "2025-02-19"
+output: html_document
+---
+
+```{r, include=FALSE}
+# Increase printed output for tibbles
+options(tibble.print_max = Inf, tibble.print_min = Inf)
+```
+
+# Libraries
+```{r}
+# Function to load (and install if necessary) packages
+load_or_install <- function(pkg) {             
+  if (!require(pkg, character.only = TRUE)) {
+    install.packages(pkg, dependencies = TRUE)
+    library(pkg, character.only = TRUE)
+  }
+}
+packages <- c("tidyverse", "knitr", "kableExtra", "MASS", "ggalluvial", "ggmosaic", "randomForest")
+invisible(lapply(packages, load_or_install))
+
+# Load libraries explicitly
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(MASS)       # for polr
+library(ggalluvial)
+library(ggmosaic)
+library(randomForest)
+```
+
+# Data Loading and Merge
+```{r}
+# Load datasets (update file paths if necessary)
+wave1 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", show_col_types = FALSE)
+wave2 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", show_col_types = FALSE)
+wave3 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", show_col_types = FALSE)
+
+# Ensure consistent respondent ID format
+wave1$resp_id <- trimws(as.character(wave1$resp_id))
+wave2$resp_id <- trimws(as.character(wave2$resp_id))
+wave3$resp_id <- trimws(as.character(wave3$resp_id))
+
+# Merge datasets using full joins and remove duplicate respondents
+merged_data <- wave1 %>%
+  full_join(wave2, by = "resp_id", suffix = c("_w1", "_w2")) %>%
+  full_join(wave3, by = "resp_id", suffix = c("", "_w3")) %>%
+  distinct(resp_id, .keep_all = TRUE)
+```
+
+# Homogenization for Work-From-Home (WFH)
+```{r}
+# Create new homogenized variables for WFH.
+# For Wave 1 we use the existing 'wfh_expect', for Wave 2 we use the new variable 'w2_wfh_expect'
+# and for Wave 3 we use 'w3_wfh_expect' (derived from policy/possibility responses).
+merged_data <- merged_data %>%
+  mutate(
+    # For Wave 1, use wfh_expect as before
+    wfh_expect_w1_homogenized = if_else(wfh_expect == "Yes", "Yes", 
+                                        if_else(wfh_expect == "No", "No", NA_character_)),
+    # For Wave 2, use the new variable w2_wfh_expect; convert "Question not displayed to respondent" to NA
+    wfh_expect_w2_homogenized = if_else(w2_wfh_expect %in% c("Yes", "No"), 
+                                        w2_wfh_expect, NA_character_),
+    # For Wave 3, create w3_wfh_expect from the provided responses and then homogenize
+    w3_wfh_expect = case_when(
+      w3_wfh_possible == "None of it" ~ "No",
+      w3_empl_expect == "No" ~ NA_character_,
+      w3_wfh_policy_expect %in% c("I expect to be able to choose to work from home, but only on some days",
+                                  "I expect to be able to choose to work from home as much as I want",
+                                  "I expect to have to work from home whenever I am working") ~ "Yes",
+      w3_wfh_policy_expect == "I expect not to have the option to work from home" ~ "No",
+      TRUE ~ NA_character_
+    ),
+    wfh_expect_w3_homogenized = if_else(w3_wfh_expect == "Yes", "Yes",
+                                        if_else(w3_wfh_expect == "No", "No", NA_character_))
+  )
+```
+
+# Adding Demographic Variables
+```{r}
+merged_data <- merged_data %>%
+  mutate(
+    moved_houses = case_when(
+      home_move %in% c("Yes, to a new metropolitan area", "Yes, within the same metropolitan area") ~ 1,
+      home_move == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    changed_jobs = case_when(
+      job_change == "Yes" ~ 1,
+      job_change == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    age = as.numeric(age),
+    gender = if_else(gender %in% c("Male", "Female"), gender, NA_character_),
+    age_group = case_when(
+      age < 30 ~ "Under 30",
+      age >= 30 & age <= 50 ~ "30-50",
+      age > 50 ~ "Over 50",
+      TRUE ~ "Unknown"
+    ),
+    renter_status = case_when(
+      tenure_harm == "Rent" ~ "Renter",
+      tenure_harm %in% c("Own without a mortgage", "Own with a mortgage") ~ "Owner",
+      TRUE ~ "Other"
+    )
+  )
+```
+
+# Stability Calculation Functions
+```{r}
+compute_stability_for_trio <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.data[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.data[[var_names[2]]], map_function),
+      numeric_wave3 = sapply(.data[[var_names[3]]], map_function)
+    ) %>%
+    mutate(
+      !!paste0(prefix, "_strict") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) return(NA_integer_)
+        else if(max(abs(diff(vec))) == 0) return(1) else return(3)
+      }, numeric_wave1, numeric_wave2, numeric_wave3),
+      !!paste0(prefix, "_lenient") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) return(NA_integer_)
+        else if(max(abs(diff(vec))) == 0) return(1)
+        else if(max(abs(diff(vec))) == 1) return(2) else return(3)
+      }, numeric_wave1, numeric_wave2, numeric_wave3)
+    ) %>%
+    dplyr::select(-all_of(c("numeric_wave1", "numeric_wave2", "numeric_wave3")))
+  return(data)
+}
+
+compute_stability_two_wave <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.data[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.data[[var_names[2]]], map_function)
+    ) %>%
+    mutate(
+      diff = abs(numeric_wave2 - numeric_wave1),
+      !!paste0(prefix, "_lenient") := case_when(
+        diff == 0 ~ 1,
+        diff == 1 ~ 2,
+        diff > 1 ~ 3
+      )
+    ) %>%
+    dplyr::select(-all_of(c("numeric_wave1", "numeric_wave2", "diff")))
+  return(data)
+}
+
+map_binary <- function(response) {
+  case_when(
+    response == "Yes" ~ 2,
+    response == "No" ~ 1,
+    TRUE ~ NA_real_
+  )
+}
+```
+
+# Section A: WFH Analysis – All Three Waves
+```{r}
+# Filter for non-missing responses in all three waves; create trajectory variable.
+wfh_data <- merged_data %>%
+  filter(!is.na(wfh_expect_w1_homogenized),
+         !is.na(wfh_expect_w2_homogenized),
+         !is.na(wfh_expect_w3_homogenized)) %>%
+  mutate(trajectory = paste(wfh_expect_w1_homogenized,
+                            wfh_expect_w2_homogenized,
+                            wfh_expect_w3_homogenized,
+                            sep = "-"))
+wfh_data <- compute_stability_for_trio(wfh_data,
+                                       c("wfh_expect_w1_homogenized",
+                                         "wfh_expect_w2_homogenized",
+                                         "wfh_expect_w3_homogenized"),
+                                       map_binary,
+                                       "WFH_stability")
+wfh_data$WFH_stability_lenient <- as.factor(wfh_data$WFH_stability_lenient)
+
+# Overall summary (3-wave)
+overall_summary_wfh <- wfh_data %>% 
+  group_by(WFH_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("Overall Summary of WFH Stability (3-wave):\n")
+print(overall_summary_wfh)
+
+# Trajectory distribution (3-wave)
+wfh_vector_trails <- wfh_data %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Trajectory Distribution (3-wave):\n")
+print(wfh_vector_trails)
+
+# Bar chart of overall stability (3-wave)
+p_bar_wfh <- ggplot(overall_summary_wfh, aes(x = factor(WFH_stability_lenient, levels = c(1,2,3)),
+                                              y = percent,
+                                              fill = factor(WFH_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Stability Level",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH, 3-wave)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_wfh)
+
+# Alluvial diagram for 3-wave trajectories
+wfh_plot_data <- wfh_data %>% separate(trajectory, into = c("Wave1", "Wave2", "Wave3"), sep = "-")
+levels_wfh <- levels(as.factor(wfh_data$WFH_stability_lenient))
+for (lvl in levels_wfh) {
+  p_alluvial <- wfh_plot_data %>% 
+    filter(WFH_stability_lenient == lvl) %>%
+    ggplot(aes(axis1 = Wave1, axis2 = Wave2, axis3 = Wave3)) +
+    scale_x_discrete(limits = c("Wave 1", "Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+    xlab("Survey Wave") +
+    geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+    geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+    geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+               size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+    theme_classic(base_size = 14) +
+    ggtitle(paste("Alluvial Diagram for WFH (3-wave), Stability Level", lvl))
+  print(p_alluvial)
+}
+
+# Random Forest Analysis for WFH (3-wave)
+set.seed(123)
+# Remove rows with missing outcome and demographic predictors
+wfh_rf_data_3wave <- wfh_data %>%
+  drop_na(WFH_stability_lenient, age_group, gender, renter_status, moved_houses, changed_jobs)
+wfh_rf_3wave <- randomForest(WFH_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                             data = wfh_rf_data_3wave, ntree = 1000, mtry = 3, importance = TRUE)
+print(wfh_rf_3wave)
+cat("\nRandom Forest Confusion Matrix (3-wave):\n")
+print(wfh_rf_3wave$confusion)
+varImpPlot(wfh_rf_3wave, main = "Random Forest Variable Importance (WFH, 3-wave)")
+
+pred_probs_3wave <- predict(wfh_rf_3wave, newdata = wfh_rf_data_3wave, type = "prob")
+df_boxplot_3wave <- cbind(wfh_rf_data_3wave, pred_probs_3wave)
+ggplot(df_boxplot_3wave, aes(x = WFH_stability_lenient, y = `2`)) +
+  geom_boxplot() +
+  labs(x = "Actual WFH Stability Class",
+       y = "Predicted Probability for 'Yes'",
+       title = "Boxplot of Predicted Probabilities by Actual Class (WFH, 3-wave)") +
+  theme_minimal(base_size = 14)
+```
+
+# Section B: WFH Analysis – Waves 1 & 2 Only
+```{r}
+# Filter for non-missing responses in waves 1 and 2; create trajectory variable.
+wfh_w12 <- merged_data %>%
+  filter(!is.na(wfh_expect_w1_homogenized), !is.na(w2_wfh_expect)) %>%
+  mutate(trajectory = paste(wfh_expect_w1_homogenized, w2_wfh_expect, sep = "-"))
+# Note: For Waves 1 & 2, we now use w2_wfh_expect (the new variable)
+wfh_w12 <- compute_stability_two_wave(wfh_w12,
+                                      c("wfh_expect_w1_homogenized", "w2_wfh_expect"),
+                                      map_binary, "WFH_stability")
+wfh_w12$WFH_stability_lenient <- as.factor(wfh_w12$WFH_stability_lenient)
+
+overall_summary_w12 <- wfh_w12 %>% 
+  group_by(WFH_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nOverall Summary of WFH Stability (Waves 1 & 2):\n")
+print(overall_summary_w12)
+
+wfh_w12_trails <- wfh_w12 %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Trajectory Distribution (Waves 1 & 2):\n")
+print(wfh_w12_trails)
+
+# Bar chart for overall stability (Waves 1 & 2)
+p_bar_w12 <- ggplot(overall_summary_w12, aes(x = factor(WFH_stability_lenient, levels = c(1,2,3)),
+                                              y = percent,
+                                              fill = factor(WFH_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Stability Level",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH, Waves 1 & 2)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_w12)
+
+# Two-wave alluvial diagram for Waves 1 & 2
+wfh_w12_plot <- wfh_w12 %>% separate(trajectory, into = c("Wave1", "Wave2"), sep = "-")
+p_alluvial_w12 <- ggplot(wfh_w12_plot, aes(axis1 = Wave1, axis2 = Wave2)) +
+  scale_x_discrete(limits = c("Wave 1", "Wave 2"), expand = c(0.15, 0.15)) +
+  xlab("Survey Wave") +
+  geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+  geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+  geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+             size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+  theme_classic(base_size = 14) +
+  ggtitle("Alluvial Diagram for WFH (Waves 1 & 2)")
+print(p_alluvial_w12)
+
+# Random Forest Analysis for WFH (Waves 1 & 2)
+set.seed(123)
+wfh_rf_data_w12 <- wfh_w12 %>%
+  drop_na(WFH_stability_lenient, age_group, gender, renter_status, moved_houses, changed_jobs)
+wfh_rf_w12 <- randomForest(WFH_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                           data = wfh_rf_data_w12, ntree = 1000, mtry = 3, importance = TRUE)
+print(wfh_rf_w12)
+cat("\nRandom Forest Confusion Matrix (Waves 1 & 2):\n")
+print(wfh_rf_w12$confusion)
+varImpPlot(wfh_rf_w12, main = "Random Forest Variable Importance (WFH, Waves 1 & 2)")
+
+pred_probs_w12 <- predict(wfh_rf_w12, newdata = wfh_rf_data_w12, type = "prob")
+df_boxplot_w12 <- cbind(wfh_rf_data_w12, pred_probs_w12)
+ggplot(df_boxplot_w12, aes(x = WFH_stability_lenient, y = `2`)) +
+  geom_boxplot() +
+  labs(x = "Actual WFH Stability Class",
+       y = "Predicted Probability for 'Yes'",
+       title = "Boxplot of Predicted Probabilities by Actual Class (WFH, Waves 1 & 2)") +
+  theme_minimal(base_size = 14)
+```
+
+# Section C: WFH Analysis – Waves 2 & 3 Only
+```{r}
+# Section C: WFH Analysis – Waves 2 & 3 Only
+wfh_w23 <- merged_data %>%
+  filter(!is.na(w2_wfh_expect), !is.na(wfh_expect_w3_homogenized)) %>%
+  mutate(trajectory = paste(w2_wfh_expect, wfh_expect_w3_homogenized, sep = "-"))
+wfh_w23 <- compute_stability_two_wave(wfh_w23,
+                                      c("w2_wfh_expect", "wfh_expect_w3_homogenized"),
+                                      map_binary, "WFH_stability")
+wfh_w23$WFH_stability_lenient <- as.factor(wfh_w23$WFH_stability_lenient)
+
+overall_summary_w23 <- wfh_w23 %>% 
+  group_by(WFH_stability_lenient) %>% 
+  summarise(count = n(), .groups = "drop") %>% 
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nOverall Summary of WFH Stability (Waves 2 & 3):\n")
+print(overall_summary_w23)
+
+wfh_w23_trails <- wfh_w23 %>%
+  group_by(trajectory) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+cat("\nWFH Trajectory Distribution (Waves 2 & 3):\n")
+print(wfh_w23_trails)
+
+# Bar chart for overall stability (Waves 2 & 3)
+p_bar_w23 <- ggplot(overall_summary_w23, aes(x = factor(WFH_stability_lenient, levels = c(1,2,3)),
+                                              y = percent,
+                                              fill = factor(WFH_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "WFH Stability Level",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (WFH, Waves 2 & 3)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p_bar_w23)
+
+# Two-wave alluvial diagram for Waves 2 & 3
+wfh_w23_plot <- wfh_w23 %>% separate(trajectory, into = c("Wave2", "Wave3"), sep = "-")
+p_alluvial_w23 <- ggplot(wfh_w23_plot, aes(axis1 = Wave2, axis2 = Wave3)) +
+  scale_x_discrete(limits = c("Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+  xlab("Survey Wave") +
+  geom_alluvium(aes(fill = Wave2), width = 0.15, alpha = 0.85) +
+  geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+  geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+             size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+  theme_classic(base_size = 14) +
+  ggtitle("Alluvial Diagram for WFH (Waves 2 & 3)")
+print(p_alluvial_w23)
+
+# Random Forest Analysis for WFH (Waves 2 & 3)
+wfh_rf_data <- wfh_w23 %>% drop_na(WFH_stability_lenient, age_group, gender, renter_status, moved_houses, changed_jobs)
+set.seed(123)
+wfh_rf_w23 <- randomForest(WFH_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                           data = wfh_rf_data, ntree = 1000, mtry = 3, importance = TRUE)
+print(wfh_rf_w23)
+cat("\nRandom Forest Confusion Matrix (Waves 2 & 3):\n")
+print(wfh_rf_w23$confusion)
+varImpPlot(wfh_rf_w23, main = "Random Forest Variable Importance (WFH, Waves 2 & 3)")
+
+pred_probs_w23 <- predict(wfh_rf_w23, newdata = wfh_rf_data, type = "prob")
+df_boxplot_w23 <- cbind(wfh_rf_data, pred_probs_w23)
+ggplot(df_boxplot_w23, aes(x = WFH_stability_lenient, y = `2`)) +
+  geom_boxplot() +
+  labs(x = "Actual WFH Stability Class",
+       y = "Predicted Probability for 'Yes'",
+       title = "Boxplot of Predicted Probabilities by Actual Class (WFH, Waves 2 & 3)") +
+  theme_minimal(base_size = 14)
+```
+
+
+```{r}
+# --- Logistic Regression with Cross-Validation and SMOTE using caret ---
+
+# Load caret if not already loaded
+load_or_install("caret")
+library(caret)
+
+set.seed(123)
+
+# Prepare the dataset: Drop rows with missing values in outcome and predictors.
+# Here we recode the outcome as a binary factor: we define "Yes" as when the stability equals 2 (or your chosen threshold),
+# and "No" otherwise.
+wfh_lr_data <- wfh_data %>%
+  drop_na(WFH_stability_lenient, age_group, gender, renter_status, moved_houses, changed_jobs) %>%
+  mutate(WFH_binary = factor(if_else(WFH_stability_lenient == 2, "Yes", "No"),
+                             levels = c("No", "Yes")))
+
+# Set up training control with 10-fold cross-validation and SMOTE for sampling.
+train_ctrl <- trainControl(method = "cv", 
+                           number = 10, 
+                           sampling = "smote",    # Apply SMOTE to handle class imbalance
+                           classProbs = TRUE,
+                           summaryFunction = twoClassSummary,  # Use ROC as performance metric
+                           savePredictions = "final")
+
+# Fit logistic regression using caret's train function.
+wfh_lr_model <- train(WFH_binary ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                      data = wfh_lr_data,
+                      method = "glm",
+                      family = binomial,
+                      trControl = train_ctrl,
+                      metric = "ROC")
+
+# Display the model summary (caret's output)
+print(wfh_lr_model)
+
+# Obtain predicted probabilities for the "Yes" class from the fitted model.
+wfh_lr_data <- wfh_lr_data %>%
+  mutate(pred_prob_yes = predict(wfh_lr_model, newdata = ., type = "prob")[, "Yes"])
+
+# Create a boxplot to show the distribution of predicted probabilities by the actual outcome.
+ggplot(wfh_lr_data, aes(x = WFH_binary, y = pred_prob_yes)) +
+  geom_boxplot(fill = "#1b9e77", color = "black") +
+  labs(x = "Actual WFH Class",
+       y = "Predicted Probability for 'Yes'",
+       title = "Boxplot of Predicted Probabilities by Actual WFH Class\n(Logistic Regression with CV & SMOTE)") +
+  theme_minimal(base_size = 14)
+
+# Create a summary table of predicted probabilities by actual outcome.
+pred_summary <- wfh_lr_data %>%
+  group_by(WFH_binary) %>%
+  summarise(
+    count = n(),
+    min_prob = min(pred_prob_yes, na.rm = TRUE),
+    median_prob = median(pred_prob_yes, na.rm = TRUE),
+    mean_prob = mean(pred_prob_yes, na.rm = TRUE),
+    max_prob = max(pred_prob_yes, na.rm = TRUE)
+  )
+
+knitr::kable(pred_summary, caption = "Summary of Predicted Probabilities by Actual WFH Class")
+```
+
+```{r}
+# Aggregate Summary Table for All Demographic Predictors (converted to character)
+# Assuming wfh_lr_data already exists and includes:
+#   - A binary outcome variable (WFH_binary) that we modeled,
+#   - A column 'pred_prob_yes' that stores the predicted probability for "Yes",
+#   - Demographic predictor columns: age_group, gender, renter_status, moved_houses, changed_jobs.
+
+# We'll generate summary tables for each demographic variable to show its influence on the predicted probability for "Yes".
+
+library(dplyr)
+library(knitr)
+library(ggplot2)
+
+demographic_vars <- c("age_group", "gender", "renter_status", "moved_houses", "changed_jobs")
+
+# Create a summary table for each predictor
+for (var in demographic_vars) {
+  effect_df <- wfh_lr_data %>%
+    group_by(.data[[var]]) %>%
+    summarise(
+      count = n(),
+      mean_prob = round(mean(pred_prob_yes, na.rm = TRUE), 3),
+      sd_prob = round(sd(pred_prob_yes, na.rm = TRUE), 3)
+    ) %>%
+    rename(Level = 1)
+  
+  cat("\nInfluence of", var, "on predicted probability for 'Yes':\n")
+  print(knitr::kable(effect_df, caption = paste("Predicted Probability Summary by", var)))
+}
+
+# Optionally, plot boxplots for each demographic variable to visualize the distribution of predicted probabilities
+
+# Create a function to generate a boxplot for a given demographic variable
+plot_demographic_influence <- function(data, var, title_suffix = "") {
+  ggplot(data, aes_string(x = var, y = "pred_prob_yes")) +
+    geom_boxplot(fill = "#1b9e77", color = "black") +
+    labs(title = paste("Predicted Probability of 'Yes' by", var, title_suffix),
+         x = var, y = "Predicted Probability for 'Yes'") +
+    theme_minimal(base_size = 14)
+}
+
+# Generate boxplots for all demographic predictors
+plots <- lapply(demographic_vars, function(v) plot_demographic_influence(wfh_lr_data, v))
+# To view them one by one, you can print each plot:
+for (p in plots) {
+  print(p)
+}
+```

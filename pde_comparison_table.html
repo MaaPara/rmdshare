@@ -1,0 +1,83 @@
+<table class="table table-striped table-hover table-condensed" style="width: auto !important; margin-left: auto; margin-right: auto;">
+<caption>Comparison of Numerical Methods for Solving PDEs</caption>
+ <thead>
+<tr>
+<th style="empty-cells: hide;border-bottom:hidden;" colspan="1"></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">MAE</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">RMSE</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Emax</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Exec Time</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Stability</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Scalability</div></th>
+</tr>
+<tr>
+<th style="empty-cells: hide;border-bottom:hidden;" colspan="1"></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="6"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Accuracy</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Execution Time</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Stability</div></th>
+<th style="border-bottom:hidden;padding-bottom:0; padding-left:3px;padding-right:3px;text-align: center; " colspan="2"><div style="border-bottom: 1px solid #ddd; padding-bottom: 5px; ">Scalability</div></th>
+</tr>
+  <tr>
+   <th style="text-align:left;"> Method </th>
+   <th style="text-align:right;"> Accuracy: MAE (Linear) </th>
+   <th style="text-align:right;"> Accuracy: MAE (Nonlinear) </th>
+   <th style="text-align:right;"> Accuracy: RMSE (Linear) </th>
+   <th style="text-align:right;"> Accuracy: RMSE (Nonlinear) </th>
+   <th style="text-align:right;"> Accuracy: Emax (Linear) </th>
+   <th style="text-align:right;"> Accuracy: Emax (Nonlinear) </th>
+   <th style="text-align:right;"> Execution Time (Linear) </th>
+   <th style="text-align:right;"> Execution Time (Nonlinear) </th>
+   <th style="text-align:left;"> Stability (Linear) </th>
+   <th style="text-align:left;"> Stability (Nonlinear) </th>
+   <th style="text-align:left;"> Scalability (Linear) </th>
+   <th style="text-align:left;"> Scalability (Nonlinear) </th>
+  </tr>
+ </thead>
+<tbody>
+  <tr>
+   <td style="text-align:left;"> Explicit Euler </td>
+   <td style="text-align:right;"> 0.000005 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.000006 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.000009 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.015 </td>
+   <td style="text-align:right;"> 0.005 </td>
+   <td style="text-align:left;"> Stable </td>
+   <td style="text-align:left;"> Unstable </td>
+   <td style="text-align:left;"> Demo </td>
+   <td style="text-align:left;"> Demo </td>
+  </tr>
+  <tr>
+   <td style="text-align:left;"> Crank-Nicolson </td>
+   <td style="text-align:right;"> 0.000003 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.000003 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.000005 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.000 </td>
+   <td style="text-align:right;"> 0.000 </td>
+   <td style="text-align:left;"> Stable </td>
+   <td style="text-align:left;"> Unstable </td>
+   <td style="text-align:left;"> Demo </td>
+   <td style="text-align:left;"> Demo </td>
+  </tr>
+  <tr>
+   <td style="text-align:left;"> FEM </td>
+   <td style="text-align:right;"> 0.013740 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.015339 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.021801 </td>
+   <td style="text-align:right;"> NaN </td>
+   <td style="text-align:right;"> 0.005 </td>
+   <td style="text-align:right;"> 0.000 </td>
+   <td style="text-align:left;"> Stable </td>
+   <td style="text-align:left;"> Unstable </td>
+   <td style="text-align:left;"> Demo </td>
+   <td style="text-align:left;"> Demo </td>
+  </tr>
+</tbody>
+</table>

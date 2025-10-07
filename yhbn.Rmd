@@ -1,0 +1,402 @@
+---
+title: "Special Activities Analysis: Online Shopping"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    df_print: kable
+---
+
+```{r, include=FALSE}
+options(tibble.print_max = Inf, tibble.print_min = Inf)
+```
+
+# Setup & Libraries
+```{r}
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(MASS)       # for ordinal logistic regression (polr)
+library(ggalluvial)
+library(ggmosaic)   # for mosaic plots
+```
+
+# Data Loading and Merge
+```{r}
+# Load datasets
+wave1 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE1DATAFINAL.csv", show_col_types = FALSE)
+wave2 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE2DATAFINAL.csv", show_col_types = FALSE)
+wave3 <- read_csv("C:/Users/maata/Downloads/COVIDPANEL/WAVE3DATAFINAL.csv", show_col_types = FALSE)
+
+# Ensure consistent respondent ID format
+wave1$resp_id <- trimws(as.character(wave1$resp_id))
+wave2$resp_id <- trimws(as.character(wave2$resp_id))
+wave3$resp_id <- trimws(as.character(wave3$resp_id))
+
+# Full join to include all data, even if missing
+merged_data <- wave1 %>%
+  full_join(wave2, by = "resp_id", suffix = c("_w1", "_w2")) %>%
+  full_join(wave3, by = "resp_id", suffix = c("", "_w3"))
+```
+
+# New Homogenization Logic for Special Activities (Online Shopping)
+```{r}
+homogenize_special_activities <- function(response) {
+  case_when(
+    response %in% c("Every day", "A few times/week", "A few times a week") ~ "Frequent",
+    response %in% c("A few times/month", "A few times a month") ~ "Moderate",
+    response %in% c("A few times/year", "A few times a year") ~ "Rare",
+    response == "Never" ~ "Never",
+    response %in% c("Variable not available in datasource", "Seen but unanswered") ~ NA_character_,
+    is.na(response) ~ NA_character_,
+    TRUE ~ "Unknown"
+  )
+}
+
+apply_homogenization_special_activities <- function(data, variables) {
+  for (variable in variables) {
+    data <- data %>%
+      mutate(!!paste0(variable, "_homogenized") := homogenize_special_activities(!!sym(variable)))
+  }
+  return(data)
+}
+
+# Define the Online Shopping variables
+online_vars <- c(
+  "shdi_exp_onlineother_w1b", 
+  "w2_shdi_exp_onlineother", 
+  "w3_shdi_exp_onlineother"
+)
+
+# Apply homogenization to Online Shopping variables
+homogenized_data <- apply_homogenization_special_activities(merged_data, online_vars)
+```
+
+# New Numeric Mapping for Special Activities
+```{r}
+# Mapping: Frequent -> 4, Moderate -> 3, Rare -> 2, Never -> 1
+map_special_activities <- function(response) {
+  case_when(
+    response == "Frequent" ~ 4,
+    response == "Moderate" ~ 3,
+    response == "Rare" ~ 2,
+    response == "Never" ~ 1,
+    TRUE ~ NA_real_
+  )
+}
+```
+
+# Stability Calculation Functions
+```{r}
+compute_stability_for_trio <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.[[var_names[2]]], map_function),
+      numeric_wave3 = sapply(.[[var_names[3]]], map_function)
+    ) %>%
+    mutate(
+      !!paste0(prefix, "_strict") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) {
+          return(NA_integer_)
+        } else {
+          diffs <- abs(diff(vec))
+          if(max(diffs) == 0) return(1) else return(3)
+        }
+      }, numeric_wave1, numeric_wave2, numeric_wave3),
+      !!paste0(prefix, "_lenient") := mapply(function(x, y, z) {
+        vec <- c(x, y, z)
+        if(any(is.na(vec))) {
+          return(NA_integer_)
+        } else {
+          diffs <- abs(diff(vec))
+          if(max(diffs) == 0) {
+            return(1)
+          } else if(max(diffs) == 1) {
+            return(2)
+          } else {
+            return(3)
+          }
+        }
+      }, numeric_wave1, numeric_wave2, numeric_wave3)
+    ) %>%
+    dplyr::select(-numeric_wave1, -numeric_wave2, -numeric_wave3)
+  return(data)
+}
+
+compute_stability_two_wave <- function(data, var_names, map_function, prefix) {
+  data <- data %>%
+    mutate(
+      numeric_wave1 = sapply(.[[var_names[1]]], map_function),
+      numeric_wave2 = sapply(.[[var_names[2]]], map_function)
+    ) %>%
+    mutate(
+      diff = abs(numeric_wave2 - numeric_wave1),
+      !!paste0(prefix, "_lenient") := case_when(
+        diff == 0 ~ 1,
+        diff == 1 ~ 2,
+        diff > 1 ~ 3
+      )
+    ) %>%
+    dplyr::select(-numeric_wave1, -numeric_wave2, -diff)
+  return(data)
+}
+```
+
+# Extracting Demographic Variables
+```{r}
+homogenized_data <- homogenized_data %>%
+  mutate(
+    moved_houses = case_when(
+      home_move %in% c("Yes, to a new metropolitan area", "Yes, within the same metropolitan area") ~ 1,
+      home_move == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    changed_jobs = case_when(
+      job_change == "Yes" ~ 1,
+      job_change == "No" ~ 0,
+      TRUE ~ NA_real_
+    ),
+    age = as.numeric(age),
+    age_group = case_when(
+      age < 30 ~ "Under 30",
+      age >= 30 & age <= 50 ~ "30-50",
+      age > 50 ~ "Over 50",
+      TRUE ~ "Unknown"
+    ),
+    gender = case_when(
+      gender %in% c("Male", "Female") ~ gender,
+      TRUE ~ NA_character_
+    ),
+    renter_status = case_when(
+      tenure_harm == "Rent" ~ "Renter",
+      tenure_harm %in% c("Own without a mortgage", "Own with a mortgage") ~ "Owner",
+      TRUE ~ "Other"
+    )
+  )
+```
+
+# Analysis for Online Shopping (Three-Wave Participants)
+```{r}
+online_three_wave <- homogenized_data %>%
+  filter(!is.na(shdi_exp_onlineother_w1b_homogenized),
+         !is.na(w2_shdi_exp_onlineother_homogenized),
+         !is.na(w3_shdi_exp_onlineother_homogenized)) %>%
+  mutate(trajectory = paste(shdi_exp_onlineother_w1b_homogenized,
+                            w2_shdi_exp_onlineother_homogenized,
+                            w3_shdi_exp_onlineother_homogenized,
+                            sep = "-"))
+
+online_three_wave <- compute_stability_for_trio(online_three_wave,
+                                                  c("shdi_exp_onlineother_w1b_homogenized",
+                                                    "w2_shdi_exp_onlineother_homogenized",
+                                                    "w3_shdi_exp_onlineother_homogenized"),
+                                                  map_special_activities,
+                                                  "Online_stability")
+
+overall_summary_online <- online_three_wave %>%
+  group_by(Online_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Three-Wave Online Shopping: Overall Stability Summary ---\n")
+print(overall_summary_online)
+
+composition_online <- online_three_wave %>%
+  group_by(Online_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Online_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Online_stability_lenient, desc(count))
+
+cat("\n--- Three-Wave Online Shopping: Trajectory Composition ---\n")
+print(composition_online)
+```
+
+# Ordinal Logistic Regression for Online Shopping (Three-Wave)
+```{r}
+online_three_wave <- online_three_wave %>%
+  mutate(Online_stability_lenient = factor(Online_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_online_three_wave <- polr(Online_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                                data = online_three_wave, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Three-Wave Online Shopping) ---\n")
+summary(model_online_three_wave)
+
+ctable_online <- coef(summary(model_online_three_wave))
+pvals_online <- pnorm(abs(ctable_online[, "t value"]), lower.tail = FALSE) * 2
+ctable_online <- cbind(ctable_online, "p value" = round(pvals_online, 4))
+knitr::kable(ctable_online, caption = "Ordinal Logistic Regression Coefficients (Three-Wave Online Shopping)")
+```
+
+# Analysis for Online Shopping (Waves 1 & 2 Participants)
+```{r}
+online_w12 <- homogenized_data %>%
+  filter(!is.na(shdi_exp_onlineother_w1b_homogenized),
+         !is.na(w2_shdi_exp_onlineother_homogenized)) %>%
+  mutate(trajectory = paste(shdi_exp_onlineother_w1b_homogenized,
+                            w2_shdi_exp_onlineother_homogenized,
+                            sep = "-"))
+
+online_w12 <- compute_stability_two_wave(online_w12,
+                                           c("shdi_exp_onlineother_w1b_homogenized",
+                                             "w2_shdi_exp_onlineother_homogenized"),
+                                           map_special_activities,
+                                           "Online_stability")
+
+overall_summary_w12 <- online_w12 %>%
+  group_by(Online_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Waves 1 & 2 Online Shopping: Overall Stability Summary ---\n")
+print(overall_summary_w12)
+
+composition_w12 <- online_w12 %>%
+  group_by(Online_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Online_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Online_stability_lenient, desc(count))
+
+cat("\n--- Waves 1 & 2 Online Shopping: Trajectory Composition ---\n")
+print(composition_w12)
+
+online_w12 <- online_w12 %>%
+  mutate(Online_stability_lenient = factor(Online_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_online_w12 <- polr(Online_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                         data = online_w12, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Waves 1 & 2 Online Shopping) ---\n")
+summary(model_online_w12)
+
+ctable_online_w12 <- coef(summary(model_online_w12))
+pvals_online_w12 <- pnorm(abs(ctable_online_w12[, "t value"]), lower.tail = FALSE) * 2
+ctable_online_w12 <- cbind(ctable_online_w12, "p value" = round(pvals_online_w12, 4))
+knitr::kable(ctable_online_w12, caption = "Ordinal Logistic Regression Coefficients (Waves 1 & 2 Online Shopping)")
+```
+
+# Analysis for Online Shopping (Waves 2 & 3 Participants)
+```{r}
+online_w23 <- homogenized_data %>%
+  filter(!is.na(w2_shdi_exp_onlineother_homogenized),
+         !is.na(w3_shdi_exp_onlineother_homogenized)) %>%
+  mutate(trajectory = paste(w2_shdi_exp_onlineother_homogenized,
+                            w3_shdi_exp_onlineother_homogenized,
+                            sep = "-"))
+
+online_w23 <- compute_stability_two_wave(online_w23,
+                                           c("w2_shdi_exp_onlineother_homogenized",
+                                             "w3_shdi_exp_onlineother_homogenized"),
+                                           map_special_activities,
+                                           "Online_stability")
+
+overall_summary_w23 <- online_w23 %>%
+  group_by(Online_stability_lenient) %>%
+  summarise(count = n(), .groups = "drop") %>%
+  mutate(percent = round(count / sum(count) * 100, 2))
+
+cat("\n--- Waves 2 & 3 Online Shopping: Overall Stability Summary ---\n")
+print(overall_summary_w23)
+
+composition_w23 <- online_w23 %>%
+  group_by(Online_stability_lenient, trajectory) %>%
+  summarise(count = n(), .groups = "drop_last") %>%
+  group_by(Online_stability_lenient) %>%
+  mutate(percent = round(count / sum(count) * 100, 2)) %>%
+  ungroup() %>%
+  arrange(Online_stability_lenient, desc(count))
+
+cat("\n--- Waves 2 & 3 Online Shopping: Trajectory Composition ---\n")
+print(composition_w23)
+
+online_w23 <- online_w23 %>%
+  mutate(Online_stability_lenient = factor(Online_stability_lenient,
+                                           levels = c(1,2,3),
+                                           ordered = TRUE))
+
+model_online_w23 <- polr(Online_stability_lenient ~ age_group + gender + renter_status + moved_houses + changed_jobs,
+                         data = online_w23, Hess = TRUE)
+
+cat("\n--- Ordinal Logistic Regression (Waves 2 & 3 Online Shopping) ---\n")
+summary(model_online_w23)
+
+ctable_online_w23 <- coef(summary(model_online_w23))
+pvals_online_w23 <- pnorm(abs(ctable_online_w23[, "t value"]), lower.tail = FALSE) * 2
+ctable_online_w23 <- cbind(ctable_online_w23, "p value" = round(pvals_online_w23, 4))
+knitr::kable(ctable_online_w23, caption = "Ordinal Logistic Regression Coefficients (Waves 2 & 3 Online Shopping)")
+```
+
+# Graphs for Online Shopping
+```{r}
+p1 <- ggplot(overall_summary_online, aes(x = factor(Online_stability_lenient, levels = c(1,2,3)),
+                                           y = percent,
+                                           fill = factor(Online_stability_lenient))) +
+  geom_col(width = 0.6, color = "black") +
+  scale_fill_manual(values = c("#1b9e77", "#d95f02", "#7570b3"),
+                    name = "Stability Level",
+                    labels = c("Strict", "Mild", "Unstable")) +
+  labs(x = "Stability Level", y = "Percentage",
+       title = "Overall Stability Distribution (Three-Wave Online Shopping)") +
+  theme_classic(base_size = 14) +
+  theme(legend.position = "top")
+print(p1)
+
+# Split trajectory into individual waves
+three_wave_plot_data <- online_three_wave %>%
+  separate(trajectory, into = c("Wave1", "Wave2", "Wave3"), sep = "-")
+
+levels_stability <- levels(three_wave_plot_data$Online_stability_lenient)
+for (lvl in levels_stability) {
+  p <- three_wave_plot_data %>%
+    filter(Online_stability_lenient == lvl) %>%
+    ggplot(aes(axis1 = Wave1, axis2 = Wave2, axis3 = Wave3)) +
+    scale_x_discrete(limits = c("Wave 1", "Wave 2", "Wave 3"), expand = c(0.15, 0.15)) +
+    xlab("Survey Wave") +
+    geom_alluvium(aes(fill = Wave1), width = 0.15, alpha = 0.85) +
+    geom_stratum(width = 0.15, fill = "grey90", color = "black") +
+    geom_label(stat = "stratum", aes(label = after_stat(stratum)),
+               size = 4, fill = "white", color = "black", label.padding = unit(0.2, "lines")) +
+    theme_classic(base_size = 14) +
+    ggtitle(paste("Alluvial Diagram for Online Shopping, Stability Level", lvl))
+  print(p)
+}
+
+ctable_online <- coef(summary(model_online_three_wave))
+pvals_online <- pnorm(abs(ctable_online[, "t value"]), lower.tail = FALSE) * 2
+ctable_online <- cbind(ctable_online, "p value" = round(pvals_online, 4))
+coef_df <- as.data.frame(ctable_online)
+coef_df$term <- rownames(coef_df)
+coef_df <- coef_df %>% filter(!grepl("\\|", term))
+coef_df <- coef_df %>%
+  mutate(OR = exp(Value),
+         lower = exp(Value - 1.96 * `Std. Error`),
+         upper = exp(Value + 1.96 * `Std. Error`))
+p3 <- ggplot(coef_df, aes(x = OR, y = reorder(term, OR))) +
+  geom_point(size = 3, color = "#1b9e77") +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2, color = "#7570b3") +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red") +
+  scale_x_log10() +
+  labs(x = "Odds Ratio (log scale)", y = "Predictor",
+       title = "Forest Plot: Demographic Predictors (Three-Wave Online Shopping)") +
+  theme_minimal(base_size = 14)
+print(p3)
+```
+
+
+
+
+
+
+
+
+

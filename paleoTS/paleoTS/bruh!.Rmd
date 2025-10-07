@@ -1,0 +1,568 @@
+---
+title: "SSM Testing Script for Multi-Covariate OU Model (with vstep Profiling)"
+output: html_document
+---
+
+```{r}
+################################################################################
+## Testing why vstep is estimated as 0 in the multi-covariate OU model
+################################################################################
+# Set up: load your local paleoTS package and set working directory.
+setwd("C:/Users/maata/Downloads/DRSTERNER/paleoTS_project/paleoTS/paleoTS/")
+devtools::load_all()  # Load the paleoTS package in development mode
+
+################################################################################
+## 1) Helper Functions: Residual Diagnostics, Covariate Generators, and Simulation
+################################################################################
+
+check_residual_diagnostics <- function(resids, time_vec,
+                                       main.label = "Residual Diagnostics",
+                                       use_innov = TRUE) {
+  cat("\n--- Additional Residual Diagnostics ---\n")
+  if (use_innov) {
+    cat("Residuals interpreted as 'Kalman filter innovations'\n")
+  } else {
+    cat("Residuals interpreted as (Data - filtered estimates)\n")
+  }
+  
+  cat("\nShapiro-Wilk test (normality check):\n")
+  sw.res <- shapiro.test(resids)
+  print(sw.res)
+  
+  par(mfrow = c(2,2))
+  plot(time_vec, resids, type = "o", pch = 16,
+       main = paste("Residuals vs time\n", main.label),
+       xlab = "Time", ylab = "Residuals")
+  abline(h = 0, lty = 3)
+  
+  hist(resids, breaks = "FD",
+       main = paste("Histogram of residuals\n", main.label),
+       xlab = "Residuals", col = "gray")
+  
+  qqnorm(resids, main = paste("QQ-plot\n", main.label))
+  qqline(resids, col = "red", lty = 2)
+  
+  acf(resids, main = paste("ACF of residuals\n", main.label), lag.max = 25)
+  par(mfrow = c(1,1))
+  cat("\n----------------------------------------\n")
+}
+
+# Covariate generator functions
+linear_trend <- function(t, slope = 0.1) slope * t
+step_function <- function(t, step_time = 5, step_size = 1.5) {
+  ifelse(t < step_time, 0, step_size)
+}
+sine_wave <- function(t, amplitude = 0.75, frequency = 0.1) {
+  amplitude * sin(2 * pi * frequency * t)
+}
+
+# Simulate an OU process with 2 covariates.
+simulate_OU_with_2cov <- function(
+  ns = 100, dt = 1.0,
+  alpha_true = 2.2, vs_true = 0.2,
+  delta = 0.5,
+  b0 = 0.5, b1 = 1.2, b2 = 2,
+  cov_func1, cov_func2,
+  cov1_params = list(), cov2_params = list(),
+  seed = 123
+) {
+  set.seed(seed)
+  t_seq <- seq(0, by = dt, length.out = ns)
+  
+  cov1 <- do.call(cov_func1, c(list(t_seq), cov1_params))
+  cov2 <- do.call(cov_func2, c(list(t_seq), cov2_params))
+  
+  center <- b0 + b1 * cov1 + b2 * cov2
+  
+  y_vals <- numeric(ns)
+  y_vals[1] <- center[1] + delta
+  for (i in 2:ns) {
+    phi <- exp(-alpha_true * dt)
+    noise_sd <- sqrt((vs_true/(2*alpha_true))*(1 - phi^2))
+    y_vals[i] <- phi * y_vals[i-1] + (1-phi) * center[i] + rnorm(1, 0, noise_sd)
+  }
+  
+  nn <- rep(20, ns)
+  vv <- rep(1, ns)
+  y_paleo <- as.paleoTS(mm = y_vals, vv = vv, nn = nn, tt = t_seq)
+  
+  list(
+    y_paleo    = y_paleo,
+    cov_matrix = cbind(cov1, cov2),
+    true_center = center,
+    true_alpha  = alpha_true,
+    true_vs     = vs_true,
+    true_b0     = b0,
+    true_b1     = b1,
+    true_b2     = b2,
+    t_seq       = t_seq,
+    cov1        = cov1,
+    cov2        = cov2
+  )
+}
+
+################################################################################
+## 2) Multi-Cov OU Model: Log-Likelihood, Fit, and vstep Profiling Function
+################################################################################
+
+logL.ssm.covOU.multi <- function(p, y, Z, logL.only = TRUE) {
+  # p = [anc, vstep, alpha, b0, b1, ...]
+  anc   <- p[1]
+  vs    <- p[2]
+  alpha <- p[3]
+  
+  nb <- ncol(Z) + 1
+  b_vec <- p[4:(3+nb)]
+  b0 <- b_vec[1]
+  slopes <- b_vec[-1]
+  
+  n  <- length(y$mm)
+  dt <- c(0, diff(y$tt))
+  
+  Atv    <- array(1, dim = c(1,1,n))
+  Phitv  <- array(exp(-alpha*dt), dim = c(1,1,n))
+  mu0    <- anc
+  Sigma0 <- y$vv[1] / y$nn[1]
+  Rtv    <- array(y$vv / y$nn, dim = c(1,1,n))
+  Qtv    <- array((vs/(2*alpha))*(1 - exp(-2*alpha*dt)), dim = c(1,1,n))
+  
+  linearTerm <- b0 + as.vector(Z %*% slopes)
+  input <- linearTerm * (1 - exp(-alpha*dt))
+  
+  kf <- Kfiltertv(
+    num   = n,
+    y     = y$mm,
+    Atv   = Atv,
+    mu0   = mu0,
+    Sigma0= Sigma0,
+    Phitv = Phitv,
+    Ups   = 1,
+    Gam   = NULL,
+    Qtv   = Qtv,
+    Rtv   = Rtv,
+    input = input
+  )
+  if (logL.only) kf$like else kf
+}
+
+fitCovOU_multi <- function(y, Z, init = NULL) {
+  if (is.null(init)) {
+    nCov <- ncol(Z)
+    init <- c(
+      anc   = y$mm[1],
+      vstep = vs_true,  # you can use the "true" value as a starting guess
+      alpha = 1.0,
+      b0    = mean(y$mm),
+      rep(0, nCov)
+    )
+    names(init)[4] <- "b0"
+    for (k in 1:nCov) names(init)[4+k] <- paste0("b", k)
+  }
+  lower_b <- c(-Inf, 1e-9, 1e-9, rep(-Inf, ncol(Z)+1))
+  
+  fit <- optim(
+    par     = init,
+    fn      = logL.ssm.covOU.multi,
+    method  = "L-BFGS-B",
+    control = list(fnscale = -1),
+    lower   = lower_b,
+    y       = y,
+    Z       = Z
+  )
+  fit
+}
+
+# Profile vstep: For a grid of fixed vstep values, re-optimize remaining parameters.
+profile_vstep <- function(y, Z, fixed_vstep_vals = seq(1e-9, vs_true, length.out = 50),
+                          init_other = NULL) {
+  nCov <- ncol(Z)
+  if (is.null(init_other)) {
+    init_other <- c(
+      anc   = y$mm[1],
+      alpha = 1.0,
+      b0    = mean(y$mm),
+      rep(0, nCov)
+    )
+    names(init_other)[3] <- "b0"
+    for (k in 1:nCov) names(init_other)[3+k] <- paste0("b", k)
+  }
+  
+  results <- data.frame(vstep = fixed_vstep_vals, logL = NA)
+  
+  for (i in seq_along(fixed_vstep_vals)) {
+    fixed <- fixed_vstep_vals[i]
+    optimize_other <- function(par_other) {
+      p_full <- c(par_other[1], fixed, par_other[-1])  
+      logL_val <- logL.ssm.covOU.multi(p = p_full, y = y, Z = Z, logL.only = TRUE)
+      return(-logL_val)
+    }
+    init_guess <- init_other
+    lower_other <- c(-Inf, 1e-9, rep(-Inf, nCov+1))
+    opt_result <- optim(
+      par = init_guess,
+      fn = optimize_other,
+      method = "L-BFGS-B",
+      lower = lower_other,
+      control = list(fnscale = 1)
+    )
+    results$logL[i] <- -opt_result$value
+  }
+  results
+}
+
+################################################################################
+## 3) Simple OU Model (No Covariates): Log-Likelihood and Fit
+################################################################################
+
+logL.ssm.OU.simple <- function(par, y, logL.only = TRUE) {
+  # par = [anc, vstep, theta, alpha]
+  anc   <- par[1]
+  vs    <- par[2]
+  theta <- par[3]
+  alpha <- par[4]
+  
+  n  <- length(y$mm)
+  dt <- c(0, diff(y$tt))
+  
+  Atv   <- array(1, dim = c(1,1,n))
+  Phitv <- array(exp(-alpha*dt), dim = c(1,1,n))
+  mu0   <- anc
+  Sigma0<- y$vv[1]/y$nn[1]
+  Rtv   <- array(y$vv / y$nn, dim = c(1,1,n))
+  Qtv   <- array((vs/(2*alpha))*(1 - exp(-2*alpha*dt)), dim = c(1,1,n))
+  
+  input <- theta * (1 - exp(-alpha*dt))
+  
+  kf <- Kfiltertv(
+    num   = n, y = y$mm,
+    Atv   = Atv, mu0 = mu0, Sigma0 = Sigma0,
+    Phitv = Phitv, Ups = 1, Gam = NULL,
+    Qtv   = Qtv, Rtv = Rtv, input = input
+  )
+  if (logL.only) kf$like else kf
+}
+
+fitSimpleOU <- function(y, init = NULL) {
+  if (is.null(init)) {
+    init <- c(
+      anc   = y$mm[1],
+      vstep = 0.01,
+      theta = mean(y$mm),
+      alpha = 1.0
+    )
+  }
+  lower_simple <- c(NA, 1e-9, NA, 1e-9)
+  
+  fit <- optim(
+    par = init,
+    fn = logL.ssm.OU.simple,
+    method = "L-BFGS-B",
+    control = list(fnscale = -1),
+    lower = lower_simple,
+    y = y
+  )
+  fit
+}
+
+################################################################################
+## 4) Run Full Pipeline: Simulate, Fit Multi-Cov OU, Profile vstep, Fit Simple OU, ACF Diagnostics
+################################################################################
+
+# Define test scenarios (you can adjust or use a single scenario for testing)
+test_scenarios <- list(
+  list(
+    name = "Linear_Sine",
+    cov_func1 = linear_trend,
+    cov1_params = list(slope = 0.1),
+    cov_func2 = sine_wave,
+    cov2_params = list(amplitude = 0.75, frequency = 0.1)
+  ),
+  list(
+    name = "Step_Sine",
+    cov_func1 = step_function,
+    cov1_params = list(step_time = 5, step_size = 1.5),
+    cov_func2 = sine_wave,
+    cov2_params = list(amplitude = 0.75, frequency = 0.1)
+  ),
+  list(
+    name = "Linear_Step",
+    cov_func1 = linear_trend,
+    cov1_params = list(slope = 0.1),
+    cov_func2 = step_function,
+    cov2_params = list(step_time = 5, step_size = 1.5)
+  )
+)
+
+run_covOU_tests <- function(
+  scenarios = test_scenarios,
+  alpha_true = 2.2,
+  vs_true    = 0.2,
+  ns         = 200,
+  dt         = 1.0,
+  delta      = 0.5,
+  b0         = 0.5,
+  b1         = 1.2,
+  b2         = 2,
+  seed       = 123,
+  use_innov  = TRUE
+) {
+  for (scen in scenarios) {
+    cat("\n---------------------------\n")
+    cat(" TEST SCENARIO:", scen$name, "\n")
+    cat("---------------------------\n")
+    
+    # Simulate multi-cov data
+    sim_result <- simulate_OU_with_2cov(
+      ns         = ns,
+      dt         = dt,
+      alpha_true = alpha_true,
+      vs_true    = vs_true,
+      delta      = delta,
+      b0         = b0,
+      b1         = b1,
+      b2         = b2,
+      cov_func1  = scen$cov_func1,
+      cov_func2  = scen$cov_func2,
+      cov1_params= scen$cov1_params,
+      cov2_params= scen$cov2_params,
+      seed       = seed
+    )
+    y_paleo <- sim_result$y_paleo
+    Z       <- sim_result$cov_matrix
+    
+    cat("\nACF of the raw data (y_paleo$mm) BEFORE model fitting:\n")
+    raw_acf <- acf(y_paleo$mm, plot = FALSE)
+    print(round(raw_acf$acf, 4))
+    
+    cat("\n--- Covariate Diagnostics ---\n")
+    par(mfrow = c(2,2))
+    plot(sim_result$t_seq, sim_result$cov1, type = "l", col = "blue", 
+         main = "Covariate 1", xlab = "Time", ylab = "Covariate 1")
+    plot(sim_result$t_seq, sim_result$cov2, type = "l", col = "green", 
+         main = "Covariate 2", xlab = "Time", ylab = "Covariate 2")
+    cat("Summary of Covariate 1:\n"); print(summary(sim_result$cov1))
+    cat("Summary of Covariate 2:\n"); print(summary(sim_result$cov2))
+    acf(sim_result$cov1, plot = TRUE, main = "ACF: Covariate 1")
+    acf(sim_result$cov2, plot = TRUE, main = "ACF: Covariate 2")
+    
+    ## Fit multi-cov OU model
+    init_params <- c(
+      anc   = y_paleo$mm[1],
+      vstep = vs_true,
+      alpha = alpha_true,
+      b0    = b0,
+      b1    = b1,
+      b2    = b2
+    )
+    lower_bounds <- c(-Inf, 1e-9, 1e-9, -Inf, -Inf, -Inf)
+    
+    fit <- optim(
+      par     = init_params,
+      fn      = logL.ssm.covOU.multi,
+      method  = "L-BFGS-B",
+      control = list(fnscale = -1, maxit = 1000),
+      lower   = lower_bounds,
+      y       = y_paleo,
+      Z       = Z
+    )
+    
+    if (fit$convergence != 0)
+      cat("Optimization did not converge, code:", fit$convergence, "\n")
+    
+    fit_covOU <- as.paleoTSfit(
+      logL        = fit$value,
+      parameters  = fit$par,
+      modelName   = "covOU-multi",
+      method      = "SSM",
+      K           = length(fit$par),
+      n           = length(y_paleo$mm),
+      se          = NULL,
+      convergence = fit$convergence,
+      logLFunction= "logL.ssm.covOU.multi"
+    )
+    fit_covOU$kf <- logL.ssm.covOU.multi(
+      p = fit_covOU$parameters,
+      y = y_paleo,
+      Z = Z,
+      logL.only = FALSE
+    )
+    
+    cat("\nFitted Covariate-based OU parameters:\n")
+    print(fit_covOU$parameters)
+    cat("  True alpha:", alpha_true, "\n")
+    cat("  True vs:   ", vs_true, "\n")
+    cat(sprintf("  Fitted alpha: %.4f\n", fit_covOU$parameters["alpha"]))
+    cat(sprintf("  alpha difference: %.4f\n", fit_covOU$parameters["alpha"] - alpha_true))
+    cat(sprintf("  vstep difference: %.4f\n", fit_covOU$parameters["vstep"] - vs_true))
+    
+    cat("true regression coeffs:\n")
+    cat("  b0 =", sim_result$true_b0, 
+        ", b1 =", sim_result$true_b1, 
+        ", b2 =", sim_result$true_b2, "\n")
+    if (all(c("b0", "b1", "b2") %in% names(fit_covOU$parameters))) {
+      diff_b0 <- fit_covOU$parameters["b0"] - sim_result$true_b0
+      diff_b1 <- fit_covOU$parameters["b1"] - sim_result$true_b1
+      diff_b2 <- fit_covOU$parameters["b2"] - sim_result$true_b2
+      cat("differences (fitted - true) for regression coeffs:\n")
+      cat(sprintf("  b0 diff: %.4f\n", diff_b0))
+      cat(sprintf("  b1 diff: %.4f\n", diff_b1))
+      cat(sprintf("  b2 diff: %.4f\n", diff_b2))
+    }
+    
+    par(mfrow = c(2,2))
+    plot(y_paleo, main = paste("Cov OU Fit -", scen$name),
+         xlab = "Time", ylab = "Trait value", col = "black", pch = 16)
+    lines(y_paleo$tt, drop(fit_covOU$kf$xf), col = "yellow", lwd = 3)
+    lines(y_paleo$tt, sim_result$true_center, col = "red", lwd = 2, lty = 2)
+    
+    if (use_innov && !is.null(fit_covOU$kf$innov)) {
+      rr_cov <- as.vector(fit_covOU$kf$innov)
+      label_cov <- "Innovations"
+    } else {
+      fitted_vals <- drop(fit_covOU$kf$xf)
+      rr_cov <- y_paleo$mm - fitted_vals
+      label_cov <- "Residuals"
+    }
+    
+    hist(rr_cov, main = paste("Hist:", label_cov),
+         xlab = label_cov, col = "gray")
+    cat("Summary (Cov model ", label_cov, "):\n", sep = "")
+    print(summary(rr_cov))
+    
+    acf_cov <- acf(rr_cov, plot = TRUE, main = paste("ACF:", label_cov))
+    cat("ACF vals for cov model ", label_cov, ":\n", sep = "")
+    print(round(acf_cov$acf, 4))
+    
+    plot(y_paleo$tt, rr_cov, type = "l",
+         main = paste(label_cov, "over time -", scen$name),
+         xlab = "Time", ylab = label_cov, col = "purple")
+    
+    check_residual_diagnostics(rr_cov, y_paleo$tt,
+                               main.label = paste(scen$name, "-", label_cov),
+                               use_innov = use_innov)
+    
+    cat("\n---------------------------------\n")
+    
+    ############################################################################
+    ### Profile vstep likelihood for the multi-cov OU model in this scenario.
+    ############################################################################
+    cat("\n--- Profiling logL vs. vstep for multi-cov OU ---\n")
+    prof_results <- profile_vstep(y_paleo, Z, fixed_vstep_vals = seq(1e-9, vs_true, length.out = 50))
+    plot(prof_results$vstep, prof_results$logL, type="l", lwd=2,
+         main = paste("Likelihood Profile vs. vstep -", scen$name),
+         xlab = "Fixed vstep", ylab = "Log-Likelihood")
+    cat("Profiled logL vs. vstep:\n")
+    print(round(prof_results, 4))
+    
+    ############################################################################
+    ### Now, fit a SIMPLE OU model (no covariates) to the same data and compute its ACF.
+    ############################################################################
+    cat("\n--- Now fitting a SIMPLE OU model (no covariates) ---\n")
+    
+    logL.ssm.OU.simple <- function(par, y, logL.only = TRUE) {
+      # par = [anc, vstep, theta, alpha]
+      anc   <- par[1]
+      vs    <- par[2]
+      theta <- par[3]
+      alpha <- par[4]
+      
+      n  <- length(y$mm)
+      dt <- c(0, diff(y$tt))
+      
+      Atv   <- array(1, dim = c(1,1,n))
+      Phitv <- array(exp(-alpha*dt), dim = c(1,1,n))
+      mu0   <- anc
+      Sigma0<- y$vv[1]/y$nn[1]
+      Rtv   <- array(y$vv / y$nn, dim = c(1,1,n))
+      Qtv   <- array((vs/(2*alpha))*(1 - exp(-2*alpha*dt)), dim = c(1,1,n))
+      
+      input <- theta*(1 - exp(-alpha*dt))
+      
+      kf <- Kfiltertv(
+        num   = n, y = y$mm,
+        Atv   = Atv, mu0 = mu0, Sigma0 = Sigma0,
+        Phitv = Phitv, Ups = 1, Gam = NULL,
+        Qtv   = Qtv, Rtv = Rtv, input = input
+      )
+      if (logL.only) kf$like else kf
+    }
+    
+    init_simple <- c(
+      anc   = y_paleo$mm[1],
+      vstep = 0.01,
+      theta = mean(y_paleo$mm),
+      alpha = 1.0
+    )
+    lower_simple <- c(NA, 1e-9, NA, 1e-9)
+    
+    fit_simple <- optim(
+      par = init_simple,
+      fn = logL.ssm.OU.simple,
+      method = "L-BFGS-B",
+      control = list(fnscale = -1),
+      lower = lower_simple,
+      y = y_paleo
+    )
+    
+    cat("\nFitted Simple OU parameters:\n")
+    print(fit_simple$par)
+    cat(sprintf("  logL= %.4f\n", fit_simple$value))
+    
+    kf_simple <- logL.ssm.OU.simple(par = fit_simple$par, y = y_paleo, logL.only = FALSE)
+    simple_innov <- as.vector(kf_simple$innov)
+    
+    acf_simple <- acf(simple_innov, plot = TRUE, main = "ACF: Simple OU Innovations")
+    cat("\nACF of Simple OU Innovations:\n")
+    print(round(acf_simple$acf, 4))
+    
+    cat("\nCheck residual diagnostics for Simple OU innovations:\n")
+    check_residual_diagnostics(simple_innov, y_paleo$tt,
+                               main.label = "Simple OU Innovations",
+                               use_innov = TRUE)
+    
+    cat("\n===== Done fitting simple OU for scenario:", scen$name, "=====\n")
+  }
+  
+  cat("\nAll tests done. See console & plots.\n")
+}
+```
+
+```{r}
+test_scenarios <- list(
+  list(
+    name = "Linear_Sine",
+    cov_func1 = linear_trend,
+    cov1_params = list(slope = 0.1),
+    cov_func2 = sine_wave,
+    cov2_params = list(amplitude = 0.75, frequency = 0.1)
+  ),
+  list(
+    name = "Step_Sine",
+    cov_func1 = step_function,
+    cov1_params = list(step_time = 5, step_size = 1.5),
+    cov_func2 = sine_wave,
+    cov2_params = list(amplitude = 0.75, frequency = 0.1)
+  ),
+  list(
+    name = "Linear_Step",
+    cov_func1 = linear_trend,
+    cov1_params = list(slope = 0.1),
+    cov_func2 = step_function,
+    cov2_params = list(step_time = 5, step_size = 1.5)
+  )
+)
+
+run_covOU_tests(
+  scenarios = test_scenarios,
+  alpha_true = 2.2,
+  vs_true    = 0.2,
+  ns         = 200,
+  dt         = 1.0,
+  delta      = 0.5,
+  b0         = 0.5,
+  b1         = 1.2,
+  b2         = 2,
+  seed       = 123,
+  use_innov  = TRUE
+)
+```
